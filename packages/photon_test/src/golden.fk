@@ -116,6 +116,12 @@ task golden_save_actual(name: word, actual: Image) -> word {
 task golden_check_full(name: word, actual: Image, tol: int, max_outlier_ratio: num, vulkan_errors: int) -> bool {
     pilot golden = golden_path(name)
     if golden_update_mode() {
+        -- Permission to replace a golden does not waive validation: a run with
+        -- Vulkan errors must not become the new reference.
+        if vulkan_errors != 0 {
+            say "FAIL " + name + ": not updating golden, run had " + vulkan_errors.to_word() + " Vulkan validation error(s)"
+            give back false
+        }
         golden_mkdir_p(golden_root())
         pilot code = png_write_file(golden, actual)
         if code != PNG_OK {

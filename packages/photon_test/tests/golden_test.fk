@@ -67,6 +67,12 @@ task test_temp_dir() -> void {
     test_assert("near fails at tol 0", not golden_check("scene", near, 0))
     test_assert("near allowed by ratio", golden_check_full("scene", near, 0, 0.01, 0))
     test_assert("vulkan errors fail", not golden_check_full("scene", img, 0, 0.0, 1))
+    -- update mode does not waive validation: nothing is written
+    forget(TMP_GOLDEN + "/scene_vk.png")
+    process::set_env("PHOTON_UPDATE_GOLDENS", "1")
+    test_assert("vulkan errors fail in update mode", not golden_check_full("scene_vk", img, 0, 0.0, 2))
+    process::set_env("PHOTON_UPDATE_GOLDENS", "")
+    test_assert("no golden written with vulkan errors", not fs::exists(TMP_GOLDEN + "/scene_vk.png"))
     -- 5. real mismatch -> artifacts on disk
     forget(TMP_OUT + "/scene_actual.png")
     forget(TMP_OUT + "/scene_diff.png")
