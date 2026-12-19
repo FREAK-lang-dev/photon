@@ -149,7 +149,7 @@ task reader_slice(r: ByteReader, offset: int, len: int) -> ByteReader {
 
 task peek_u16_be(r: ByteReader, offset: int) -> int {
     if r.error_code != BR_OK { give back 0 }
-    if offset < 0 or offset + 2 > r.limit - r.base {
+    if offset < 0 or offset > r.limit - r.base - 2 {
         r.error_code = BR_ERR_OUT_OF_BOUNDS
         give back 0
     }
@@ -159,7 +159,7 @@ task peek_u16_be(r: ByteReader, offset: int) -> int {
 
 task peek_u32_be(r: ByteReader, offset: int) -> int {
     if r.error_code != BR_OK { give back 0 }
-    if offset < 0 or offset + 4 > r.limit - r.base {
+    if offset < 0 or offset > r.limit - r.base - 4 {
         r.error_code = BR_ERR_OUT_OF_BOUNDS
         give back 0
     }

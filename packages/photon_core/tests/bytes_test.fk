@@ -49,6 +49,14 @@ task oob() -> void {
     pilot r5 = reader_new(sample())
     test_assert_int("peek oob", peek_u32_be(r5, 15), 0)
     test_assert("peek oob fails", reader_failed(r5))
+    -- An offset near the int limit must be refused, not overflow `offset + n`.
+    pilot huge = 9223372036854775807 - 1
+    pilot r6 = reader_new(sample())
+    test_assert_int("peek u16 huge offset", peek_u16_be(r6, huge), 0)
+    test_assert("peek u16 huge offset fails", reader_failed(r6))
+    pilot r7 = reader_new(sample())
+    test_assert_int("peek u32 huge offset", peek_u32_be(r7, huge), 0)
+    test_assert("peek u32 huge offset fails", reader_failed(r7))
 }
 
 task slices() -> void {
