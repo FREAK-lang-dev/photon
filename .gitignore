@@ -1,0 +1,4 @@
+test_out/
+**/hangar.lock
+**/.freak/
+*.o
