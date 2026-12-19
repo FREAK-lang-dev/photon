@@ -16,3 +16,4 @@ image_new = "image::image_new"
 
 [tests]
 png = "tests/png_test.fk"
+decode_fixtures = "tests/decode_fixtures_test.fk"

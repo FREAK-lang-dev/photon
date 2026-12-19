@@ -1,0 +1,78 @@
+-- Decode PNGs written by an independent encoder (tools/gen_png_fixtures.py,
+-- Python zlib) and compare every pixel against the expected .rgba dump.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::image::{Image}
+use self::png::{PngResult, png_read_file, png_error_text, PNG_OK}
+
+fixed pilot FIXTURE_DIR: word = "tests/fixtures/"
+
+task slurp(path: word) -> ByteBuffer {
+    pilot t = fs::read_bytes_ticket(path)
+    if not fs::result_ok(t) {
+        fs::result_release(t)
+        test_assert("readable " + path, false)
+    }
+    pilot bytes: ByteBuffer = fs::result_bytes(t)
+    fs::result_release(t)
+    give back bytes
+}
+
+-- Index of the first byte that differs, or -1.
+task first_diff(a: ByteBuffer, b: ByteBuffer, n: int) -> int {
+    for each i in 0..n {
+        if a.byte_at(i) != b.byte_at(i) { give back i }
+    }
+    give back -1
+}
+
+task check_one(name: word, w: int, h: int) -> void {
+    pilot r = png_read_file(FIXTURE_DIR + name + ".png")
+    test_assert_word(name + " decodes", png_error_text(PNG_OK), png_error_text(r.error_code))
+    test_assert_int(name + " width", w, r.img.w)
+    test_assert_int(name + " height", h, r.img.h)
+    pilot mut want = slurp(FIXTURE_DIR + name + ".rgba")
+    pilot actual_px = r.img.px
+    test_assert_int(name + " rgba size", want.length(), actual_px.length())
+    pilot at = first_diff(want, actual_px, want.length())
+    if at >= 0 {
+        pilot px = at / 4
+        say name + ": first difference at pixel (" + word_from_int(px % w) + ", " + word_from_int(px / w) + ") channel " + word_from_int(at % 4) + ": want " + word_from_int(want.byte_at(at)) + " got " + word_from_int(actual_px.byte_at(at))
+    }
+    test_assert_int(name + " pixels match", -1, at)
+    want.release()
+}
+
+-- manifest.txt: one "NAME W H" per line.
+task main() {
+    pilot text = fs::read(FIXTURE_DIR + "manifest.txt")
+    pilot mut field = 0
+    pilot mut name = ""
+    pilot mut start = 0
+    pilot mut w = 0
+    pilot mut h = 0
+    pilot mut count = 0
+    for each i in 0..text.length() {
+        pilot ch = text.byte_at(i)
+        if ch == 32 or ch == 10 or ch == 13 {
+            if field == 0 and i > start { name = text.substring(start, i - start) }
+            if ch == 32 { field += 1 }
+            if ch == 10 {
+                if name != "" {
+                    check_one(name, w, h)
+                    count += 1
+                }
+                field = 0
+                name = ""
+                w = 0
+                h = 0
+            }
+            start = i + 1
+        } else if field == 1 {
+            w = w * 10 + (ch - 48)
+        } else if field == 2 {
+            h = h * 10 + (ch - 48)
+        }
+    }
+    say "decoded " + word_from_int(count) + " fixtures"
+    test_assert("manifest lists fixtures", count >= 30)
+}
