@@ -71,6 +71,10 @@ change. Every node counts its layouts (`node_layout_count`) for tests.
   Row = max ascent when baseline-aligned, else the highest child baseline;
   Column = first child with one. A child with no baseline aligns its
   bottom edge (CSS). Baseline cross alignment on a Column acts as start.
+* A baseline-aligned Row flags the children whose baselines it read
+  (`FLAG_BASELINE_USED`, down the chain the baseline came from); a change
+  under such a child climbs past it even if it is a boundary, so the Row
+  re-places its children (Flutter does this through its baseline cache).
 * A Positioned child anchored right/bottom or by alignment is laid out with
   `parent_uses_size = true` (its position depends on its size); left+top
   anchored children are boundaries as docs/04 §5.3 says.
@@ -95,6 +99,8 @@ freak build bench/layout_bench.fk --opt=3 -o /tmp/layout_bench && /tmp/layout_be
 hand in the comment above it), the relayout-boundary proof
 (`tests/boundary_test.fk`), tree/constraint unit tests and torture cases.
 The benchmark builds a 5,003-node tree (100 fixed-size cards of 50 nodes in
-a scrolling column); on a 2.1 GHz Xeon (LLVM, `--opt=3`) a full layout is
-about 0.95 ms (target < 1.5 ms) and a single-boundary text edit about
-2.5 us (target < 50 us), 10 us with the whole 50-node card dirty.
+a scrolling column); on a 2.1 GHz Xeon (LLVM, `--opt=3`) a full layout
+(every node dirty, measure caches warm) takes about 0.95-1.0 ms median
+(target < 1.5 ms), the very first layout including measuring 2,000 texts
+1.4-3.4 ms, and a single-boundary text edit about 2.5 us (target < 50 us),
+10 us with the whole 50-node card dirty. The C backend is within ~10%.
