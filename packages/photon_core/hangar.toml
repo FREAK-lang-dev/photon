@@ -11,6 +11,8 @@ color = "src/color.fk"
 bytes = "src/bytes.fk"
 arena = "src/arena.fk"
 bump = "src/bump.fk"
+utf8 = "src/utf8.fk"
+abi = "src/abi.fk"
 
 [exports]
 
@@ -19,3 +21,5 @@ math = "tests/math_test.fk"
 color = "tests/color_test.fk"
 arena = "tests/arena_test.fk"
 bytes = "tests/bytes_test.fk"
+utf8 = "tests/utf8_test.fk"
+abi = "tests/abi_test.fk"

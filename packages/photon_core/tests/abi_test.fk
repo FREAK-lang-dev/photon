@@ -1,0 +1,32 @@
+use std::test::{test_assert, test_assert_int}
+use self::abi::{QuadInstance, abi_self_check, abi_report, abi_probe_quad, quad_encode, quad_decode, quad_flags, quad_flags_kind, quad_flags_grad, quad_flags_tex_slot, quad_dump_line, QUAD_INSTANCE_SIZE}
+use self::math::{rect, vec4, radii}
+use self::color::{rgba8}
+
+task main() {
+    pilot failures = abi_self_check()
+    if failures > 0 { say abi_report }
+    test_assert_int("docs/08 ABI assertions", failures, 0)
+    -- Several instances back to back stay 128-byte strided.
+    pilot buf = ByteBuffer::new()
+    for each i in 0..3 {
+        pilot q = abi_probe_quad()
+        q.bounds = rect(i.to_num() * 10.0, 0.5, 100.25, 0.1)
+        q.color_primary = rgba8(i, 2, 3, 255)
+        quad_encode(q, buf)
+    }
+    test_assert_int("3 instances", buf.length(), 3 * QUAD_INSTANCE_SIZE)
+    pilot q2 = quad_decode(buf, 2 * QUAD_INSTANCE_SIZE)
+    test_assert("decoded bounds.x", q2.bounds.x == 20.0)
+    test_assert("decoded bounds.w exact in f32", q2.bounds.w == 100.25)
+    test_assert("decoded bounds.h f32-rounded", q2.bounds.h == 0.100000001490116119384765625)
+    test_assert_int("decoded colour", q2.color_primary, rgba8(2, 2, 3, 255))
+    test_assert("decoded radii", q2.corner_radii.tl == 9.0 and q2.corner_radii.bl == 12.0)
+    test_assert("decoded extra", q2.extra.z == 27.0)
+    pilot f = quad_flags(3, 1, 7)
+    test_assert_int("flags kind", quad_flags_kind(f), 3)
+    test_assert_int("flags grad", quad_flags_grad(f), 1)
+    test_assert_int("flags tex slot", quad_flags_tex_slot(f), 7)
+    test_assert_int("flags masks overflow", quad_flags(31, 7, 511), 65343)
+    test_assert("dump line", quad_dump_line(q2).starts_with("quad bounds=(20"))
+}
