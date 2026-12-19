@@ -1,0 +1,468 @@
+-- photon_core::utf8: UTF-8 decode/encode and grapheme cluster boundaries.
+--
+-- Text is a FREAK `word` (UTF-8 bytes; length() and byte_at() are byte based).
+-- Decoding is strict (RFC 3629): overlongs, surrogates, values past U+10FFFF
+-- and truncated sequences decode to U+FFFD and consume one byte, so a caret
+-- always moves forward and every byte offset stays reachable.
+--
+-- Graphemes follow UAX #29 extended grapheme clusters (GB3-GB13) with a
+-- compact property table covering Latin, Greek, Cyrillic, Hebrew, Arabic,
+-- Devanagari-family marks, Hangul, regional indicators, emoji modifiers, ZWJ
+-- sequences and tags. photon_type (Phase 1C) replaces the table with one
+-- generated from the Unicode Character Database; the rules stay here.
+
+fixed pilot UTF8_REPLACEMENT: int = 65533
+
+-- Byte length of the sequence decoded by the last utf8_decode_at call.
+pilot mut utf8_last_len: int = 0
+
+task utf8_cont(s: word, i: int) -> int {
+    if i >= s.length() { give back -1 }
+    pilot b = s.byte_at(i)
+    if (b & 192) != 128 { give back -1 }
+    give back b & 63
+}
+
+-- Decode the scalar starting at byte i. Sets utf8_last_len. Past the end
+-- gives -1 with length 0.
+task utf8_decode_at(s: word, i: int) -> int {
+    pilot n = s.length()
+    if i < 0 or i >= n {
+        utf8_last_len = 0
+        give back -1
+    }
+    pilot b0 = s.byte_at(i)
+    utf8_last_len = 1
+    if b0 < 128 { give back b0 }
+    if b0 >= 194 and b0 <= 223 {
+        pilot c1 = utf8_cont(s, i + 1)
+        if c1 < 0 { give back UTF8_REPLACEMENT }
+        utf8_last_len = 2
+        give back ((b0 & 31) << 6) | c1
+    }
+    if b0 >= 224 and b0 <= 239 {
+        pilot c1 = utf8_cont(s, i + 1)
+        pilot c2 = utf8_cont(s, i + 2)
+        if c1 < 0 or c2 < 0 { give back UTF8_REPLACEMENT }
+        pilot cp = ((b0 & 15) << 12) | (c1 << 6) | c2
+        -- Overlong (< U+0800) or a UTF-16 surrogate.
+        if cp < 2048 or (cp >= 55296 and cp <= 57343) { give back UTF8_REPLACEMENT }
+        utf8_last_len = 3
+        give back cp
+    }
+    if b0 >= 240 and b0 <= 244 {
+        pilot c1 = utf8_cont(s, i + 1)
+        pilot c2 = utf8_cont(s, i + 2)
+        pilot c3 = utf8_cont(s, i + 3)
+        if c1 < 0 or c2 < 0 or c3 < 0 { give back UTF8_REPLACEMENT }
+        pilot cp = ((b0 & 7) << 18) | (c1 << 12) | (c2 << 6) | c3
+        if cp < 65536 or cp > 1114111 { give back UTF8_REPLACEMENT }
+        utf8_last_len = 4
+        give back cp
+    }
+    -- Stray continuation byte, C0/C1 overlong lead, or F5..FF.
+    give back UTF8_REPLACEMENT
+}
+
+task utf8_cont_buf(s: ByteBuffer, i: int) -> int {
+    if i >= s.length() { give back -1 }
+    pilot b = s.byte_at(i)
+    if (b & 192) != 128 { give back -1 }
+    give back b & 63
+}
+
+-- ByteBuffer twin of utf8_decode_at, for raw bytes (files, clipboard, IME).
+-- FREAK words are always valid UTF-8 (the runtime refuses to build an
+-- invalid one), so the malformed-input rules matter most here.
+task utf8_decode_buf_at(s: ByteBuffer, i: int) -> int {
+    pilot n = s.length()
+    if i < 0 or i >= n {
+        utf8_last_len = 0
+        give back -1
+    }
+    pilot b0 = s.byte_at(i)
+    utf8_last_len = 1
+    if b0 < 128 { give back b0 }
+    if b0 >= 194 and b0 <= 223 {
+        pilot c1 = utf8_cont_buf(s, i + 1)
+        if c1 < 0 { give back UTF8_REPLACEMENT }
+        utf8_last_len = 2
+        give back ((b0 & 31) << 6) | c1
+    }
+    if b0 >= 224 and b0 <= 239 {
+        pilot c1 = utf8_cont_buf(s, i + 1)
+        pilot c2 = utf8_cont_buf(s, i + 2)
+        if c1 < 0 or c2 < 0 { give back UTF8_REPLACEMENT }
+        pilot cp = ((b0 & 15) << 12) | (c1 << 6) | c2
+        -- Overlong (< U+0800) or a UTF-16 surrogate.
+        if cp < 2048 or (cp >= 55296 and cp <= 57343) { give back UTF8_REPLACEMENT }
+        utf8_last_len = 3
+        give back cp
+    }
+    if b0 >= 240 and b0 <= 244 {
+        pilot c1 = utf8_cont_buf(s, i + 1)
+        pilot c2 = utf8_cont_buf(s, i + 2)
+        pilot c3 = utf8_cont_buf(s, i + 3)
+        if c1 < 0 or c2 < 0 or c3 < 0 { give back UTF8_REPLACEMENT }
+        pilot cp = ((b0 & 7) << 18) | (c1 << 12) | (c2 << 6) | c3
+        if cp < 65536 or cp > 1114111 { give back UTF8_REPLACEMENT }
+        utf8_last_len = 4
+        give back cp
+    }
+    -- Stray continuation byte, C0/C1 overlong lead, or F5..FF.
+    give back UTF8_REPLACEMENT
+}
+
+-- Byte offset of the scalar after the one at i.
+task utf8_next(s: word, i: int) -> int {
+    if i >= s.length() { give back s.length() }
+    utf8_decode_at(s, i)
+    give back i + utf8_last_len
+}
+
+-- Byte offset of the scalar before i (i itself must be a scalar boundary).
+task utf8_prev(s: word, i: int) -> int {
+    if i <= 0 { give back 0 }
+    -- Walk back over at most 3 continuation bytes, then confirm the lead
+    -- decodes to exactly reach i; otherwise the previous byte stands alone.
+    pilot mut j = i - 1
+    pilot mut steps = 0
+    repeat while j > 0 and steps < 3 and (s.byte_at(j) & 192) == 128 {
+        j -= 1
+        steps += 1
+    }
+    utf8_decode_at(s, j)
+    if j + utf8_last_len == i { give back j }
+    give back i - 1
+}
+
+task utf8_is_valid_buf(s: ByteBuffer) -> bool {
+    pilot mut i = 0
+    pilot n = s.length()
+    repeat while i < n {
+        pilot cp = utf8_decode_buf_at(s, i)
+        if cp == UTF8_REPLACEMENT {
+            -- A literal U+FFFD (EF BF BD) is valid; a decode failure is not.
+            if utf8_last_len != 3 { give back false }
+        }
+        i += utf8_last_len
+    }
+    give back true
+}
+
+task utf8_count(s: word) -> int {
+    pilot mut i = 0
+    pilot mut c = 0
+    pilot n = s.length()
+    repeat while i < n {
+        utf8_decode_at(s, i)
+        i += utf8_last_len
+        c += 1
+    }
+    give back c
+}
+
+-- Bytes needed for a scalar (0 for invalid values).
+task utf8_width(cp: int) -> int {
+    if cp < 0 { give back 0 }
+    if cp < 128 { give back 1 }
+    if cp < 2048 { give back 2 }
+    if cp >= 55296 and cp <= 57343 { give back 0 }
+    if cp < 65536 { give back 3 }
+    if cp <= 1114111 { give back 4 }
+    give back 0
+}
+
+-- Append the UTF-8 bytes of cp; invalid scalars append U+FFFD. Returns bytes written.
+task utf8_encode(cp: int, out: ByteBuffer) -> int {
+    pilot mut b = out
+    pilot mut c = cp
+    if utf8_width(c) == 0 { c = UTF8_REPLACEMENT }
+    if c < 128 {
+        b.write_byte(c)
+        give back 1
+    }
+    if c < 2048 {
+        b.write_byte(192 | (c >> 6))
+        b.write_byte(128 | (c & 63))
+        give back 2
+    }
+    if c < 65536 {
+        b.write_byte(224 | (c >> 12))
+        b.write_byte(128 | ((c >> 6) & 63))
+        b.write_byte(128 | (c & 63))
+        give back 3
+    }
+    b.write_byte(240 | (c >> 18))
+    b.write_byte(128 | ((c >> 12) & 63))
+    b.write_byte(128 | ((c >> 6) & 63))
+    b.write_byte(128 | (c & 63))
+    give back 4
+}
+
+task utf8_word_of(cp: int) -> word {
+    pilot b = ByteBuffer::new()
+    utf8_encode(cp, b)
+    pilot w = b.to_word()
+    give back w
+}
+
+-- ---------------------------------------------------------------- graphemes
+
+fixed pilot GCB_OTHER: int = 0
+fixed pilot GCB_CR: int = 1
+fixed pilot GCB_LF: int = 2
+fixed pilot GCB_CONTROL: int = 3
+fixed pilot GCB_EXTEND: int = 4
+fixed pilot GCB_ZWJ: int = 5
+fixed pilot GCB_RI: int = 6
+fixed pilot GCB_PREPEND: int = 7
+fixed pilot GCB_SPACING_MARK: int = 8
+fixed pilot GCB_L: int = 9
+fixed pilot GCB_V: int = 10
+fixed pilot GCB_T: int = 11
+fixed pilot GCB_LV: int = 12
+fixed pilot GCB_LVT: int = 13
+fixed pilot GCB_EXT_PICT: int = 14
+
+-- Range tables: flat [lo, hi, lo, hi, ...] lists, sorted, built on first use.
+pilot mut gcb_extend: List<int> = []
+pilot mut gcb_spacing: List<int> = []
+pilot mut gcb_pict: List<int> = []
+pilot mut gcb_ready: bool = false
+
+task gcb_add(which: int, lo: int, hi: int) -> void {
+    if which == 0 {
+        gcb_extend.push(lo)
+        gcb_extend.push(hi)
+    } else if which == 1 {
+        gcb_spacing.push(lo)
+        gcb_spacing.push(hi)
+    } else {
+        gcb_pict.push(lo)
+        gcb_pict.push(hi)
+    }
+}
+
+task gcb_init() -> void {
+    if gcb_ready { give back }
+    gcb_ready = true
+    -- Grapheme_Extend core: combining diacritics and the marks of common scripts.
+    gcb_add(0, 768, 879)        -- U+0300..036F combining diacritical marks
+    gcb_add(0, 1155, 1161)      -- Cyrillic combining
+    gcb_add(0, 1425, 1469)      -- Hebrew points
+    gcb_add(0, 1471, 1471)
+    gcb_add(0, 1473, 1474)
+    gcb_add(0, 1476, 1477)
+    gcb_add(0, 1479, 1479)
+    gcb_add(0, 1552, 1562)      -- Arabic marks
+    gcb_add(0, 1611, 1631)
+    gcb_add(0, 1648, 1648)
+    gcb_add(0, 1750, 1756)
+    gcb_add(0, 1759, 1764)
+    gcb_add(0, 1767, 1768)
+    gcb_add(0, 1770, 1773)
+    gcb_add(0, 2304, 2306)      -- Devanagari
+    gcb_add(0, 2362, 2362)
+    gcb_add(0, 2364, 2364)
+    gcb_add(0, 2369, 2376)
+    gcb_add(0, 2381, 2381)
+    gcb_add(0, 2385, 2391)
+    gcb_add(0, 2402, 2403)
+    gcb_add(0, 2433, 2433)      -- Bengali
+    gcb_add(0, 2492, 2492)
+    gcb_add(0, 2497, 2500)
+    gcb_add(0, 2509, 2509)
+    gcb_add(0, 3633, 3633)      -- Thai
+    gcb_add(0, 3636, 3642)
+    gcb_add(0, 3655, 3662)
+    gcb_add(0, 6832, 6911)      -- U+1AB0..1AFF combining extended
+    gcb_add(0, 7616, 7679)      -- U+1DC0..1DFF combining supplement
+    gcb_add(0, 8204, 8204)      -- ZWNJ
+    gcb_add(0, 8400, 8432)      -- U+20D0..20F0 combining for symbols
+    gcb_add(0, 12330, 12335)    -- CJK tone marks
+    gcb_add(0, 12441, 12442)    -- kana voicing marks
+    gcb_add(0, 65024, 65039)    -- U+FE00..FE0F variation selectors
+    gcb_add(0, 65056, 65071)    -- U+FE20..FE2F half marks
+    gcb_add(0, 65438, 65439)    -- halfwidth voicing marks
+    gcb_add(0, 127995, 127999)  -- U+1F3FB..1F3FF emoji skin tone modifiers
+    gcb_add(0, 917536, 917631)  -- U+E0020..E007F tags
+    gcb_add(0, 917760, 917999)  -- U+E0100..E01EF variation selectors supplement
+    -- SpacingMark core (Indic vowel signs that attach to the previous letter).
+    gcb_add(1, 2307, 2307)
+    gcb_add(1, 2363, 2363)
+    gcb_add(1, 2366, 2368)
+    gcb_add(1, 2377, 2380)
+    gcb_add(1, 2382, 2383)
+    gcb_add(1, 2434, 2435)
+    gcb_add(1, 2495, 2496)
+    gcb_add(1, 2503, 2504)
+    gcb_add(1, 2507, 2508)
+    gcb_add(1, 3635, 3635)      -- Thai sara am
+    -- Extended_Pictographic core.
+    gcb_add(2, 169, 169)
+    gcb_add(2, 174, 174)
+    gcb_add(2, 8252, 8252)
+    gcb_add(2, 8265, 8265)
+    gcb_add(2, 8482, 8482)
+    gcb_add(2, 8505, 8505)
+    gcb_add(2, 8596, 8601)
+    gcb_add(2, 8617, 8618)
+    gcb_add(2, 8986, 8987)
+    gcb_add(2, 9000, 9000)
+    gcb_add(2, 9167, 9167)
+    gcb_add(2, 9193, 9203)
+    gcb_add(2, 9208, 9210)
+    gcb_add(2, 9410, 9410)
+    gcb_add(2, 9642, 9643)
+    gcb_add(2, 9654, 9654)
+    gcb_add(2, 9664, 9664)
+    gcb_add(2, 9723, 9726)
+    gcb_add(2, 9728, 10175)     -- U+2600..27BF misc symbols + dingbats
+    gcb_add(2, 10548, 10549)
+    gcb_add(2, 11013, 11015)
+    gcb_add(2, 11035, 11036)
+    gcb_add(2, 11088, 11088)
+    gcb_add(2, 11093, 11093)
+    gcb_add(2, 12336, 12336)
+    gcb_add(2, 12349, 12349)
+    gcb_add(2, 12951, 12951)
+    gcb_add(2, 12953, 12953)
+    gcb_add(2, 126976, 127461)  -- U+1F000..1F1E5 (stops before regional indicators)
+    gcb_add(2, 127488, 127994)  -- U+1F200..1F3FA (stops before skin tones)
+    gcb_add(2, 128000, 131069)  -- U+1F400..1FFFD
+}
+
+task gcb_in(table: List<int>, cp: int) -> bool {
+    -- Binary search over [lo, hi] pairs.
+    pilot mut lo = 0
+    pilot mut hi = table.length() / 2 - 1
+    repeat while lo <= hi {
+        pilot mid = (lo + hi) / 2
+        pilot a = table[mid * 2]
+        pilot b = table[mid * 2 + 1]
+        if cp < a {
+            hi = mid - 1
+        } else if cp > b {
+            lo = mid + 1
+        } else {
+            give back true
+        }
+    }
+    give back false
+}
+
+-- Hangul syllable blocks (UAX #29 L/V/T/LV/LVT) are arithmetic, no table needed.
+task gcb_of(cp: int) -> int {
+    gcb_init()
+    if cp == 13 { give back GCB_CR }
+    if cp == 10 { give back GCB_LF }
+    if cp == 8205 { give back GCB_ZWJ }
+    if cp < 32 or (cp >= 127 and cp < 160) { give back GCB_CONTROL }
+    if cp == 173 or cp == 8203 or cp == 8232 or cp == 8233 or cp == 65279 { give back GCB_CONTROL }
+    if cp >= 8206 and cp <= 8207 { give back GCB_CONTROL }
+    if cp >= 127462 and cp <= 127487 { give back GCB_RI }
+    if cp >= 4352 and cp <= 4447 { give back GCB_L }
+    if cp >= 43360 and cp <= 43388 { give back GCB_L }
+    if cp >= 4448 and cp <= 4519 { give back GCB_V }
+    if cp >= 55216 and cp <= 55238 { give back GCB_V }
+    if cp >= 4520 and cp <= 4607 { give back GCB_T }
+    if cp >= 55243 and cp <= 55291 { give back GCB_T }
+    if cp >= 44032 and cp <= 55203 {
+        if (cp - 44032) % 28 == 0 { give back GCB_LV }
+        give back GCB_LVT
+    }
+    if cp == 1536 or cp == 1537 or cp == 1538 or cp == 1539 or cp == 1540 or cp == 1541 or cp == 1757 or cp == 2274 { give back GCB_PREPEND }
+    if gcb_in(gcb_extend, cp) { give back GCB_EXTEND }
+    if gcb_in(gcb_spacing, cp) { give back GCB_SPACING_MARK }
+    if gcb_in(gcb_pict, cp) { give back GCB_EXT_PICT }
+    give back GCB_OTHER
+}
+
+-- Is there a boundary between prev and cur (GB3..GB999)? `ri_run` is the
+-- number of regional indicators immediately before cur; `pict_zwj` is true
+-- when the text before cur ends in ExtPict Extend* ZWJ.
+task gcb_breaks(prev: int, cur: int, ri_run: int, pict_zwj: bool) -> bool {
+    if prev == GCB_CR and cur == GCB_LF { give back false }                     -- GB3
+    if prev == GCB_CR or prev == GCB_LF or prev == GCB_CONTROL { give back true } -- GB4
+    if cur == GCB_CR or cur == GCB_LF or cur == GCB_CONTROL { give back true }    -- GB5
+    if prev == GCB_L and (cur == GCB_L or cur == GCB_V or cur == GCB_LV or cur == GCB_LVT) { give back false } -- GB6
+    if (prev == GCB_LV or prev == GCB_V) and (cur == GCB_V or cur == GCB_T) { give back false }              -- GB7
+    if (prev == GCB_LVT or prev == GCB_T) and cur == GCB_T { give back false }                               -- GB8
+    if cur == GCB_EXTEND or cur == GCB_ZWJ { give back false }                  -- GB9
+    if cur == GCB_SPACING_MARK { give back false }                              -- GB9a
+    if prev == GCB_PREPEND { give back false }                                  -- GB9b
+    if pict_zwj and cur == GCB_EXT_PICT { give back false }                     -- GB11
+    if prev == GCB_RI and cur == GCB_RI and ri_run % 2 == 1 { give back false } -- GB12/13
+    give back true                                                              -- GB999
+}
+
+-- Byte offset of the next grapheme boundary after byte i (i must be a boundary).
+task grapheme_next(s: word, i: int) -> int {
+    pilot n = s.length()
+    if i >= n { give back n }
+    pilot mut prev_cp = utf8_decode_at(s, i)
+    pilot mut j = i + utf8_last_len
+    pilot mut prev = gcb_of(prev_cp)
+    pilot mut ri_run = 0
+    if prev == GCB_RI { ri_run = 1 }
+    -- GB11 state: 0 = none, 1 = seen ExtPict (Extend*), 2 = ExtPict Extend* ZWJ.
+    pilot mut pict = 0
+    if prev == GCB_EXT_PICT { pict = 1 }
+    repeat while j < n {
+        pilot cp = utf8_decode_at(s, j)
+        pilot len = utf8_last_len
+        pilot cur = gcb_of(cp)
+        if gcb_breaks(prev, cur, ri_run, pict == 2) { give back j }
+        if cur == GCB_RI { ri_run += 1 } else { ri_run = 0 }
+        if cur == GCB_EXT_PICT {
+            pict = 1
+        } else if cur == GCB_EXTEND and pict == 1 {
+            pict = 1
+        } else if cur == GCB_ZWJ and pict == 1 {
+            pict = 2
+        } else {
+            pict = 0
+        }
+        prev = cur
+        j += len
+    }
+    give back n
+}
+
+-- Byte offset of the grapheme boundary before byte i: scan forward from the
+-- start (exact; editing calls this per keystroke on one line, which is cheap).
+task grapheme_prev(s: word, i: int) -> int {
+    if i <= 0 { give back 0 }
+    pilot mut at = 0
+    pilot mut last = 0
+    repeat while at < i {
+        last = at
+        at = grapheme_next(s, at)
+    }
+    give back last
+}
+
+task grapheme_count(s: word) -> int {
+    pilot mut i = 0
+    pilot mut c = 0
+    pilot n = s.length()
+    repeat while i < n {
+        i = grapheme_next(s, i)
+        c += 1
+    }
+    give back c
+}
+
+-- Boundary offsets of s, including 0 and length (empty text gives [0]).
+task grapheme_boundaries(s: word) -> List<int> {
+    pilot mut out: List<int> = []
+    out.push(0)
+    pilot mut i = 0
+    pilot n = s.length()
+    repeat while i < n {
+        i = grapheme_next(s, i)
+        out.push(i)
+    }
+    give back out
+}
