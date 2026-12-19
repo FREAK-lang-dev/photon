@@ -278,6 +278,9 @@ task perform_kind(i: int, kind: int, mnw: num, mxw: num, mnh: num, mxh: num) -> 
     } else if kind == KIND_WRAP {
         perform_wrap(i, mnw, mxw, mnh, mxh)
     }
+    -- These kinds are never sized by their parent; children reset g_sbp to
+    -- their own answer, so clear it after them.
+    g_sbp = false
 }
 
 -- ------------------------------------------------------------ Box (§5.1)

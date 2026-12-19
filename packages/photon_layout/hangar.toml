@@ -213,3 +213,5 @@ wrap_set_spacing = "tree::wrap_set_spacing"
 
 [tests]
 smoke = "tests/smoke_test.fk"
+box = "tests/box_test.fk"
+flex = "tests/flex_test.fk"

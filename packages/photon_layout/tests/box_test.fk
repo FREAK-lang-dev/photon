@@ -1,0 +1,187 @@
+-- Box snapshots (docs/04 §5.1). Every expected dump is derived by hand from
+-- the rules; the derivation is in the comment above each case.
+-- Text measurer defaults: 8 dp per char, 16 dp lines, ascent 12.
+use std::test::{test_assert, test_assert_int}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, box_set_size, box_set_limits, box_set_width_percent, box_set_height_percent, box_set_aspect_ratio, node_set_padding, node_set_padding_all, node_set_margin_all, node_set_align, node_set_name, layout_inf}
+use self::layout::{layout_root, layout_root_with}
+use self::dump::{layout_snapshot_matches}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+-- Fixed 100x50 inside loose 0..400 x 0..300: own tight size survives the clamp.
+task fixed_in_loose() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    box_set_size(t, root, 100.0, 50.0)
+    layout_root_with(t, root, 0.0, 400.0, 0.0, 300.0)
+    snap("box fixed in loose", t, root, "[0:1] Box [B] c=(0..400, 0..300) -> sz=(100.0, 50.0) @(0.0, 0.0)\n")
+}
+
+-- A tight parent wins over the child's own size: clamp(100, 400, 400) = 400.
+task fixed_in_tight() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    add_sized(t, root, 100.0, 50.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("box fixed in tight", t, root, "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n")
+}
+
+-- align(0,0) loosens: child 100x50 centred at ((400-100)/2, (300-50)/2) = (150, 125).
+task align_center() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, 0.0, 0.0)
+    add_sized(t, root, 100.0, 50.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("box align center", t, root, "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..400, 0..300) -> sz=(100.0, 50.0) @(150.0, 125.0)\n")
+}
+
+-- padding 10 + align(1,1): inner 380x280, child at (10 + 280, 10 + 230).
+task align_bottom_right_padded() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_padding_all(t, root, 10.0)
+    node_set_align(t, root, 1.0, 1.0)
+    add_sized(t, root, 100.0, 50.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("box align bottom-right padded", t, root, "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..380, 0..280) -> sz=(100.0, 50.0) @(290.0, 240.0)\n")
+}
+
+-- padding t5 r10 b15 l20 shrink-wraps: 100+30 x 50+20; child at (20, 5);
+-- child offered 0..400-30 x 0..300-20.
+task padding_shrink_wrap() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_padding(t, root, 5.0, 10.0, 15.0, 20.0)
+    add_sized(t, root, 100.0, 50.0)
+    layout_root_with(t, root, 0.0, 400.0, 0.0, 300.0)
+    snap("box padding shrink-wrap", t, root, "[0:1] Box [B] c=(0..400, 0..300) -> sz=(130.0, 70.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..370, 0..280) -> sz=(100.0, 50.0) @(20.0, 5.0)\n")
+}
+
+-- No child: size = padding (8+8 each way).
+task empty_padded() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_padding_all(t, root, 8.0)
+    layout_root_with(t, root, 0.0, 400.0, 0.0, 300.0)
+    snap("box empty padded", t, root, "[0:1] Box [B] c=(0..400, 0..300) -> sz=(16.0, 16.0) @(0.0, 0.0)\n")
+}
+
+-- limits w 50..120, h 0..40: the 200x100 child is offered 50..120 x 0..40 and
+-- clamps to 120x40; the box wraps it: 120x40.
+task min_max_limits() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    box_set_limits(t, root, 50.0, 120.0, 0.0, 40.0)
+    add_sized(t, root, 200.0, 100.0)
+    layout_root_with(t, root, 0.0, 400.0, 0.0, 300.0)
+    snap("box min/max limits", t, root, "[0:1] Box [B] c=(0..400, 0..300) -> sz=(120.0, 40.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(50..120, 0..40) -> sz=(120.0, 40.0) @(0.0, 0.0)\n")
+}
+
+-- min limit grows an empty box: w >= 60, h >= 30.
+task min_limit_grows() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    box_set_limits(t, root, 60.0, layout_inf(), 30.0, layout_inf())
+    layout_root_with(t, root, 0.0, 400.0, 0.0, 300.0)
+    snap("box min limit grows", t, root, "[0:1] Box [B] c=(0..400, 0..300) -> sz=(60.0, 30.0) @(0.0, 0.0)\n")
+}
+
+-- 50% x 25% of a bounded 400x300 offer = 200x75.
+task percent_size() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot b = add_box(t, root)
+    box_set_width_percent(t, b, 50.0)
+    box_set_height_percent(t, b, 25.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("box percent size", t, root, "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..400, 0..300) -> sz=(200.0, 75.0) @(0.0, 0.0)\n")
+}
+
+-- aspect 2 in 0..400 x 0..300: w = 400, h = 200.
+task aspect_from_width() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot b = add_box(t, root)
+    box_set_aspect_ratio(t, b, 2.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("box aspect from width", t, root, "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..400, 0..300) -> sz=(400.0, 200.0) @(0.0, 0.0)\n")
+}
+
+-- aspect 4 in 0..400 x 0..50: h = 400/4 = 100 > 50, so h = 50, w = 200.
+task aspect_limited_by_height() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot b = add_box(t, root)
+    box_set_aspect_ratio(t, b, 4.0)
+    layout_root(t, root, 400.0, 50.0)
+    snap("box aspect limited by height", t, root, "[0:1] Box [B] c=(400..400, 50..50) -> sz=(400.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..400, 0..50) -> sz=(200.0, 50.0) @(0.0, 0.0)\n")
+}
+
+-- margin 10 on a 100x50 child: it is offered (0..400-20, 0..300-20) and sits at (10, 10).
+task margin_offsets() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot b = add_sized(t, root, 100.0, 50.0)
+    node_set_margin_all(t, b, 10.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("box margin", t, root, "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..380, 0..280) -> sz=(100.0, 50.0) @(10.0, 10.0)\n")
+}
+
+-- margin counts toward the parent's shrink-wrap: 100+2*10 x 50+2*10 + padding 4.
+task margin_in_shrink_wrap() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_padding_all(t, root, 4.0)
+    pilot b = add_sized(t, root, 100.0, 50.0)
+    node_set_margin_all(t, b, 10.0)
+    layout_root_with(t, root, 0.0, 400.0, 0.0, 300.0)
+    snap("box margin in shrink-wrap", t, root, "[0:1] Box [B] c=(0..400, 0..300) -> sz=(128.0, 78.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(0..372, 0..272) -> sz=(100.0, 50.0) @(14.0, 14.0)\n")
+}
+
+-- 200x200, padding 10 -> child tight 180x180 (a boundary: tight), padding 20 +
+-- align centre -> text "ab" (16x16) offered 0..140, placed at 20 + (140-16)/2 = 82.
+task nested_padding_text() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_padding_all(t, root, 10.0)
+    pilot inner = add_box(t, root)
+    node_set_padding_all(t, inner, 20.0)
+    node_set_align(t, inner, 0.0, 0.0)
+    add_text(t, inner, "ab")
+    layout_root(t, root, 200.0, 200.0)
+    snap("box nested padding text", t, root, "[0:1] Box [B] c=(200..200, 200..200) -> sz=(200.0, 200.0) @(0.0, 0.0)\n" + "  [1:1] Box [B] c=(180..180, 180..180) -> sz=(180.0, 180.0) @(10.0, 10.0)\n" + "    [2:1] TextLeaf(\"ab\") c=(0..140, 0..140) -> sz=(16.0, 16.0) @(82.0, 82.0)\n")
+}
+
+-- Names show in the dump.
+task named_box() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_name(t, root, "root")
+    layout_root(t, root, 10.0, 20.0)
+    snap("box named", t, root, "[0:1] Box(root) [B] c=(10..10, 20..20) -> sz=(10.0, 20.0) @(0.0, 0.0)\n")
+}
+
+task main() {
+    fixed_in_loose()
+    fixed_in_tight()
+    align_center()
+    align_bottom_right_padded()
+    padding_shrink_wrap()
+    empty_padded()
+    min_max_limits()
+    min_limit_grows()
+    percent_size()
+    aspect_from_width()
+    aspect_limited_by_height()
+    margin_offsets()
+    margin_in_shrink_wrap()
+    nested_padding_text()
+    named_box()
+}
