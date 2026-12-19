@@ -10,6 +10,7 @@ crc = "src/crc.fk"
 inflate = "src/inflate.fk"
 png = "src/png.fk"
 diff = "src/diff.fk"
+golden = "src/golden.fk"
 
 [exports]
 Image = "image::Image"
@@ -19,3 +20,4 @@ image_new = "image::image_new"
 png = "tests/png_test.fk"
 decode_fixtures = "tests/decode_fixtures_test.fk"
 diff = "tests/diff_test.fk"
+golden = "tests/golden_test.fk"
