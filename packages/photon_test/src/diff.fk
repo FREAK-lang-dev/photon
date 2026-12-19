@@ -1,0 +1,394 @@
+-- photon_test::diff: golden pixel-diff engine (docs/07 §3).
+--
+-- A pixel MATCHES when every channel of actual and expected differs by at most
+-- `tol` (docs/07 §3.1: default 2, 0 for bit-exact checks); otherwise it is a
+-- MISMATCH. The comparison PASSES when the images have the same size and
+-- mismatch_pixels <= floor(total_pixels * max_outlier_ratio) (default ratio
+-- 0.0, i.e. strict).
+--
+-- Dimension mismatch: nothing is compared pixel by pixel. The report is FAIL,
+-- every pixel of the actual frame counts as mismatched (bbox = whole frame,
+-- quadrants = frame area split), max delta 255, no samples, and the JSON adds
+-- "error": "dimension_mismatch" and "expected_dimensions".
+use self::image::{Image, image_new, IMAGE_BPP}
+
+-- docs/07 §3.1 default channel tolerance for anti-aliased GPU output.
+fixed pilot DIFF_DEFAULT_TOL: int = 2
+-- docs/07 §3.2 asks for a handful of samples; 8 keeps the JSON short.
+fixed pilot DIFF_MAX_SAMPLES: int = 8
+-- Bytes per stored sample: x, y, expected ColorU32, actual ColorU32 as
+-- 8-byte big-endian ints.
+fixed pilot DIFF_SAMPLE_BYTES: int = 32
+
+shape DiffReport {
+    passed: bool
+    dims_match: bool
+    width: int
+    height: int
+    expected_w: int
+    expected_h: int
+    total_pixels: int
+    mismatch_pixels: int
+    -- within tolerance but not bit-identical
+    near_pixels: int
+    max_channel_delta: int
+    -- inclusive bounds of the mismatching pixels; bbox_x1 < bbox_x0 = none
+    bbox_x0: int
+    bbox_y0: int
+    bbox_x1: int
+    bbox_y1: int
+    q_top_left: int
+    q_top_right: int
+    q_bottom_left: int
+    q_bottom_right: int
+    tolerance: int
+    allowed_mismatch: int
+    sample_count: int
+    samples: ByteBuffer
+}
+
+task diff_abs(v: int) -> int {
+    if v < 0 { give back 0 - v }
+    give back v
+}
+
+task diff_put_int(b: ByteBuffer, v: int) -> void {
+    pilot mut o = b
+    o.write_int_be(v)
+}
+
+task diff_get_int(b: ByteBuffer, at: int) -> int {
+    pilot mut v = 0
+    for each i in 0..8 { v = (v << 8) | b.byte_at(at + i) }
+    give back v
+}
+
+-- Largest per-channel |a - e| of the pixels at byte offset i of both buffers.
+task diff_pixel_delta(pa: ByteBuffer, pe: ByteBuffer, i: int) -> int {
+    pilot mut d = diff_abs(pa.byte_at(i) - pe.byte_at(i))
+    pilot d1 = diff_abs(pa.byte_at(i + 1) - pe.byte_at(i + 1))
+    pilot d2 = diff_abs(pa.byte_at(i + 2) - pe.byte_at(i + 2))
+    pilot d3 = diff_abs(pa.byte_at(i + 3) - pe.byte_at(i + 3))
+    if d1 > d { d = d1 }
+    if d2 > d { d = d2 }
+    if d3 > d { d = d3 }
+    give back d
+}
+
+task diff_packed_at(p: ByteBuffer, i: int) -> int {
+    give back p.byte_at(i) | (p.byte_at(i + 1) << 8) | (p.byte_at(i + 2) << 16) | (p.byte_at(i + 3) << 24)
+}
+
+task diff_record(r: DiffReport, x: int, y: int, e: int, a: int) -> void {
+    pilot s = r.samples
+    diff_put_int(s, x)
+    diff_put_int(s, y)
+    diff_put_int(s, e)
+    diff_put_int(s, a)
+    r.sample_count += 1
+}
+
+-- Number of pixels of a w x h frame in each quadrant (split at w/2, h/2):
+-- used for the dimension-mismatch report.
+task diff_fill_quadrants(r: DiffReport, w: int, h: int) -> void {
+    pilot lw = w / 2
+    pilot th = h / 2
+    r.q_top_left = lw * th
+    r.q_top_right = (w - lw) * th
+    r.q_bottom_left = lw * (h - th)
+    r.q_bottom_right = (w - lw) * (h - th)
+}
+
+-- Compare with an allowed outlier ratio (fraction of pixels, e.g. 0.0005
+-- for docs/07's cross-GPU 0.05%).
+task diff_images_ratio(actual: Image, expected: Image, tol: int, max_outlier_ratio: num) -> DiffReport {
+    pilot w = actual.w
+    pilot h = actual.h
+    pilot total = w * h
+    pilot mut ratio = max_outlier_ratio
+    if ratio < 0.0 { ratio = 0.0 }
+    -- tiny epsilon so 480000 * 0.0005 lands on 240, not 239.99999
+    pilot allowed = (total.to_num() * ratio + 0.000001).to_int()
+    pilot r = DiffReport { passed: false, dims_match: true, width: w, height: h, expected_w: expected.w, expected_h: expected.h, total_pixels: total, mismatch_pixels: 0, near_pixels: 0, max_channel_delta: 0, bbox_x0: 0, bbox_y0: 0, bbox_x1: -1, bbox_y1: -1, q_top_left: 0, q_top_right: 0, q_bottom_left: 0, q_bottom_right: 0, tolerance: tol, allowed_mismatch: allowed, sample_count: 0, samples: ByteBuffer::with_capacity(DIFF_MAX_SAMPLES * DIFF_SAMPLE_BYTES) }
+    if w != expected.w or h != expected.h {
+        r.dims_match = false
+        r.mismatch_pixels = total
+        if total > 0 {
+            r.max_channel_delta = 255
+            r.bbox_x1 = w - 1
+            r.bbox_y1 = h - 1
+        }
+        diff_fill_quadrants(r, w, h)
+        give back r
+    }
+    pilot pa = actual.px
+    pilot pe = expected.px
+    pilot hw = w / 2
+    pilot hh = h / 2
+    pilot mut mism = 0
+    pilot mut near = 0
+    pilot mut maxd = 0
+    pilot mut x0 = w
+    pilot mut y0 = h
+    pilot mut x1 = -1
+    pilot mut y1 = -1
+    pilot mut i = 0
+    for each y in 0..h {
+        for each x in 0..w {
+            pilot d = diff_pixel_delta(pa, pe, i)
+            if d > 0 {
+                if d > maxd { maxd = d }
+                if d > tol {
+                    mism += 1
+                    if x < x0 { x0 = x }
+                    if x > x1 { x1 = x }
+                    if y < y0 { y0 = y }
+                    if y > y1 { y1 = y }
+                    if y < hh {
+                        if x < hw { r.q_top_left += 1 } else { r.q_top_right += 1 }
+                    } else {
+                        if x < hw { r.q_bottom_left += 1 } else { r.q_bottom_right += 1 }
+                    }
+                    if r.sample_count < DIFF_MAX_SAMPLES {
+                        diff_record(r, x, y, diff_packed_at(pe, i), diff_packed_at(pa, i))
+                    }
+                } else {
+                    near += 1
+                }
+            }
+            i += IMAGE_BPP
+        }
+    }
+    r.mismatch_pixels = mism
+    r.near_pixels = near
+    r.max_channel_delta = maxd
+    if mism > 0 {
+        r.bbox_x0 = x0
+        r.bbox_y0 = y0
+        r.bbox_x1 = x1
+        r.bbox_y1 = y1
+    }
+    -- more mismatches than sample slots: spread the samples evenly over the
+    -- mismatch sequence (ordinals floor(k * m / 8)) instead of the first 8
+    if mism > DIFF_MAX_SAMPLES {
+        pilot mut s = r.samples
+        s.release()
+        r.samples = ByteBuffer::with_capacity(DIFF_MAX_SAMPLES * DIFF_SAMPLE_BYTES)
+        r.sample_count = 0
+        pilot mut ordinal = 0
+        pilot mut k = 0
+        pilot mut want = 0
+        i = 0
+        for each y in 0..h {
+            for each x in 0..w {
+                if k < DIFF_MAX_SAMPLES {
+                    if diff_pixel_delta(pa, pe, i) > tol {
+                        if ordinal == want {
+                            diff_record(r, x, y, diff_packed_at(pe, i), diff_packed_at(pa, i))
+                            k += 1
+                            want = (k * mism) / DIFF_MAX_SAMPLES
+                        }
+                        ordinal += 1
+                    }
+                }
+                i += IMAGE_BPP
+            }
+        }
+    }
+    r.passed = mism <= allowed
+    give back r
+}
+
+-- Strict comparison (no outliers allowed).
+task diff_images(actual: Image, expected: Image, tol: int) -> DiffReport {
+    give back diff_images_ratio(actual, expected, tol, 0.0)
+}
+
+task diff_passed(r: DiffReport) -> bool { give back r.passed }
+
+task diff_bbox_w(r: DiffReport) -> int {
+    if r.bbox_x1 < r.bbox_x0 { give back 0 }
+    give back r.bbox_x1 - r.bbox_x0 + 1
+}
+
+task diff_bbox_h(r: DiffReport) -> int {
+    if r.bbox_y1 < r.bbox_y0 { give back 0 }
+    give back r.bbox_y1 - r.bbox_y0 + 1
+}
+
+task diff_bbox_x(r: DiffReport) -> int {
+    if r.bbox_x1 < r.bbox_x0 { give back 0 }
+    give back r.bbox_x0
+}
+
+task diff_bbox_y(r: DiffReport) -> int {
+    if r.bbox_y1 < r.bbox_y0 { give back 0 }
+    give back r.bbox_y0
+}
+
+task diff_sample_x(r: DiffReport, k: int) -> int { give back diff_get_int(r.samples, k * DIFF_SAMPLE_BYTES) }
+task diff_sample_y(r: DiffReport, k: int) -> int { give back diff_get_int(r.samples, k * DIFF_SAMPLE_BYTES + 8) }
+-- Expected / actual pixel of sample k as ColorU32.
+task diff_sample_expected(r: DiffReport, k: int) -> int { give back diff_get_int(r.samples, k * DIFF_SAMPLE_BYTES + 16) }
+task diff_sample_actual(r: DiffReport, k: int) -> int { give back diff_get_int(r.samples, k * DIFF_SAMPLE_BYTES + 24) }
+
+-- mismatch_pixels / total_pixels * 100, rounded to 3 decimals ("0.258").
+task diff_mismatch_percent_text(r: DiffReport) -> word {
+    pilot mut milli = 100000
+    if r.total_pixels > 0 {
+        milli = (r.mismatch_pixels * 100000 + r.total_pixels / 2) / r.total_pixels
+    }
+    pilot frac = milli % 1000
+    pilot mut pad = ""
+    if frac < 100 { pad = "0" }
+    if frac < 10 { pad = "00" }
+    give back word_from_int(milli / 1000) + "." + pad + word_from_int(frac)
+}
+
+-- JSON string literal (quotes included) for arbitrary text.
+task diff_json_string(text: word) -> word {
+    pilot mut out = "\""
+    pilot hex = "0123456789abcdef"
+    pilot mut start = 0
+    pilot n = text.length()
+    for each i in 0..n {
+        pilot c = text.byte_at(i)
+        if c == 34 or c == 92 or c < 32 {
+            out = out + text.substring(start, i - start)
+            if c == 34 { out = out + "\\\"" }
+            else if c == 92 { out = out + "\\\\" }
+            else if c == 10 { out = out + "\\n" }
+            else if c == 9 { out = out + "\\t" }
+            else if c == 13 { out = out + "\\r" }
+            else { out = out + "\\u00" + hex.substring(c >> 4, 1) + hex.substring(c & 15, 1) }
+            start = i + 1
+        }
+    }
+    give back out + text.substring(start, n - start) + "\""
+}
+
+task diff_rgba_json(c: int) -> word {
+    give back "[" + word_from_int(c & 0xFF) + ", " + word_from_int((c >> 8) & 0xFF) + ", " + word_from_int((c >> 16) & 0xFF) + ", " + word_from_int((c >> 24) & 0xFF) + "]"
+}
+
+task diff_delta_json(e: int, a: int) -> word {
+    pilot dr = diff_abs((e & 0xFF) - (a & 0xFF))
+    pilot dg = diff_abs(((e >> 8) & 0xFF) - ((a >> 8) & 0xFF))
+    pilot db = diff_abs(((e >> 16) & 0xFF) - ((a >> 16) & 0xFF))
+    pilot da = diff_abs(((e >> 24) & 0xFF) - ((a >> 24) & 0xFF))
+    give back "[" + word_from_int(dr) + ", " + word_from_int(dg) + ", " + word_from_int(db) + ", " + word_from_int(da) + "]"
+}
+
+task diff_status_text(r: DiffReport, vulkan_errors: int) -> word {
+    if r.passed and vulkan_errors == 0 { give back "PASS" }
+    give back "FAIL"
+}
+
+-- Agent-readable report in the exact shape of docs/07 §3.2. Empty artifact
+-- paths are left out ("artifacts": {} when both are empty). The status is
+-- FAIL when the pixels fail or vulkan_errors > 0 (pass 0 for CPU tests).
+task diff_report_json(r: DiffReport, test_name: word, vulkan_errors: int, actual_path: word, diff_path: word) -> word {
+    pilot nl = "\n"
+    pilot mut j = "{" + nl
+    j = j + "  \"status\": \"" + diff_status_text(r, vulkan_errors) + "\"," + nl
+    j = j + "  \"test_name\": " + diff_json_string(test_name) + "," + nl
+    j = j + "  \"dimensions\": [" + word_from_int(r.width) + ", " + word_from_int(r.height) + "]," + nl
+    if not r.dims_match {
+        j = j + "  \"error\": \"dimension_mismatch\"," + nl
+        j = j + "  \"expected_dimensions\": [" + word_from_int(r.expected_w) + ", " + word_from_int(r.expected_h) + "]," + nl
+    }
+    j = j + "  \"total_pixels\": " + word_from_int(r.total_pixels) + "," + nl
+    j = j + "  \"mismatch_pixels\": " + word_from_int(r.mismatch_pixels) + "," + nl
+    j = j + "  \"mismatch_percent\": " + diff_mismatch_percent_text(r) + "," + nl
+    j = j + "  \"max_channel_delta\": " + word_from_int(r.max_channel_delta) + "," + nl
+    j = j + "  \"mismatch_bbox\": " + "{" + " \"x\": " + word_from_int(diff_bbox_x(r)) + ", \"y\": " + word_from_int(diff_bbox_y(r)) + ", \"w\": " + word_from_int(diff_bbox_w(r)) + ", \"h\": " + word_from_int(diff_bbox_h(r)) + " }," + nl
+    j = j + "  \"quadrant_breakdown\": " + "{" + " \"top_left\": " + word_from_int(r.q_top_left) + ", \"top_right\": " + word_from_int(r.q_top_right) + ", \"bottom_left\": " + word_from_int(r.q_bottom_left) + ", \"bottom_right\": " + word_from_int(r.q_bottom_right) + " }," + nl
+    if r.sample_count == 0 {
+        j = j + "  \"sample_failures\": []," + nl
+    } else {
+        j = j + "  \"sample_failures\": [" + nl
+        for each k in 0..r.sample_count {
+            pilot e = diff_sample_expected(r, k)
+            pilot a = diff_sample_actual(r, k)
+            j = j + "    " + "{" + " \"x\": " + word_from_int(diff_sample_x(r, k)) + ", \"y\": " + word_from_int(diff_sample_y(r, k)) + ", \"expected\": " + diff_rgba_json(e) + ", \"actual\": " + diff_rgba_json(a) + ", \"delta\": " + diff_delta_json(e, a) + " }"
+            if k + 1 < r.sample_count { j = j + "," }
+            j = j + nl
+        }
+        j = j + "  ]," + nl
+    }
+    j = j + "  \"vulkan_validation_errors\": " + word_from_int(vulkan_errors) + "," + nl
+    if actual_path == "" and diff_path == "" {
+        j = j + "  \"artifacts\": " + "{" + "}" + nl
+    } else {
+        j = j + "  \"artifacts\": " + "{" + nl
+        if actual_path != "" {
+            j = j + "    \"actual\": " + diff_json_string(actual_path)
+            if diff_path != "" { j = j + "," }
+            j = j + nl
+        }
+        if diff_path != "" { j = j + "    \"diff\": " + diff_json_string(diff_path) + nl }
+        j = j + "  }" + nl
+    }
+    give back j + "}"
+}
+
+-- One-line human summary: "PASS name: 0 of 65536 pixels differ (tol 2, max delta 0)".
+task diff_summary(r: DiffReport, test_name: word, vulkan_errors: int) -> word {
+    pilot mut s = diff_status_text(r, vulkan_errors) + " " + test_name + ": " + word_from_int(r.mismatch_pixels) + " of " + word_from_int(r.total_pixels) + " pixels differ (tol " + word_from_int(r.tolerance) + ", max delta " + word_from_int(r.max_channel_delta) + ")"
+    if not r.dims_match {
+        s = s + ", size " + word_from_int(r.width) + "x" + word_from_int(r.height) + " vs expected " + word_from_int(r.expected_w) + "x" + word_from_int(r.expected_h)
+    }
+    if vulkan_errors > 0 { s = s + ", " + word_from_int(vulkan_errors) + " Vulkan validation errors" }
+    give back s
+}
+
+-- Visual diff (docs/07 §3.2): black = identical, dark red (128, 0, 0) =
+-- differs but within tolerance, magenta (255, 0, 255) = mismatch. All
+-- opaque. On a size mismatch the heatmap covers the union of both sizes and
+-- is magenta everywhere.
+task diff_heatmap(actual: Image, expected: Image, tol: int) -> Image {
+    if actual.w != expected.w or actual.h != expected.h {
+        pilot mut w = actual.w
+        pilot mut h = actual.h
+        if expected.w > w { w = expected.w }
+        if expected.h > h { h = expected.h }
+        pilot n = w * h
+        pilot mut px = ByteBuffer::with_capacity(n * IMAGE_BPP + 1)
+        repeat n times {
+            px.write_byte(255)
+            px.write_byte(0)
+            px.write_byte(255)
+            px.write_byte(255)
+        }
+        give back Image { w: w, h: h, px: px }
+    }
+    pilot pa = actual.px
+    pilot pe = expected.px
+    pilot n = actual.w * actual.h
+    pilot mut px = ByteBuffer::with_capacity(n * IMAGE_BPP + 1)
+    pilot mut i = 0
+    repeat n times {
+        pilot d = diff_pixel_delta(pa, pe, i)
+        if d == 0 {
+            px.write_byte(0)
+            px.write_byte(0)
+            px.write_byte(0)
+        } else if d <= tol {
+            px.write_byte(128)
+            px.write_byte(0)
+            px.write_byte(0)
+        } else {
+            px.write_byte(255)
+            px.write_byte(0)
+            px.write_byte(255)
+        }
+        px.write_byte(255)
+        i += IMAGE_BPP
+    }
+    give back Image { w: actual.w, h: actual.h, px: px }
+}
+
+task diff_report_release(r: DiffReport) -> void {
+    pilot mut s = r.samples
+    s.release()
+}
