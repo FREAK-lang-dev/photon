@@ -1,0 +1,18 @@
+[project]
+name = "photon_test"
+version = "0.1.0"
+kind = "lib"
+description = "Photon verification harness: pure-FREAK PNG codec (encode + full inflate decode) and a golden pixel-diff engine with agent-readable JSON reports."
+
+[modules]
+image = "src/image.fk"
+crc = "src/crc.fk"
+inflate = "src/inflate.fk"
+png = "src/png.fk"
+
+[exports]
+Image = "image::Image"
+image_new = "image::image_new"
+
+[tests]
+png = "tests/png_test.fk"

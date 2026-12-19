@@ -1,0 +1,567 @@
+-- photon_test::png: pure-FREAK PNG encoder and decoder (docs/07 §2).
+--
+-- Encoder (§2.1): RGBA8, colour type 6, bit depth 8, filter 0 on every row,
+-- zlib header 78 01, uncompressed stored DEFLATE blocks of at most 65535
+-- bytes, Adler-32, a single IDAT, IEND. Output is valid for every PNG reader.
+--
+-- Decoder (§2.2): full inflate (photon_test::inflate), all five scanline
+-- filters, colour types 0/2/3/4/6, bit depths 1/2/4 (types 0 and 3), 8 and
+-- 16 (high byte kept), PLTE + tRNS, multiple IDAT chunks. Output is always
+-- an RGBA8 Image (straight alpha). Adam7 interlacing is rejected with
+-- PNG_ERR_UNSUPPORTED. Malformed input never panics: the result carries a
+-- typed error code; png_error_text(code) explains it.
+use self::image::{Image, image_new, IMAGE_BPP}
+use self::crc::{crc32}
+use self::inflate::{Inflater, inflate_zlib, INFLATE_OK}
+
+fixed pilot PNG_OK: int = 0
+fixed pilot PNG_ERR_TRUNCATED: int = 1
+fixed pilot PNG_ERR_SIGNATURE: int = 2
+fixed pilot PNG_ERR_CRC: int = 3
+fixed pilot PNG_ERR_ZLIB: int = 4
+fixed pilot PNG_ERR_UNSUPPORTED: int = 5
+fixed pilot PNG_ERR_HEADER: int = 6
+fixed pilot PNG_ERR_TOO_LARGE: int = 7
+fixed pilot PNG_ERR_DATA: int = 8
+fixed pilot PNG_ERR_IO: int = 9
+
+-- Largest accepted width or height. Goldens are at most a few thousand px;
+-- the cap stops a hostile IHDR from requesting absurd allocations.
+fixed pilot PNG_MAX_DIM: int = 16384
+-- Largest decoded RGBA8 image in bytes (256 MiB = 8192 x 8192 x 4). The
+-- per-axis cap alone would still allow 1 GiB.
+fixed pilot PNG_MAX_DECODED_BYTES: int = 268435456
+-- Most payload bytes one stored DEFLATE block can carry (RFC 1951 §3.2.4).
+fixed pilot PNG_STORED_BLOCK_MAX: int = 65535
+-- PNG chunk lengths are limited to 2^31 - 1 (PNG spec §5.3).
+fixed pilot PNG_MAX_CHUNK_LEN: int = 2147483647
+
+shape PngResult {
+    error_code: int
+    -- inflate error code when error_code == PNG_ERR_ZLIB, else 0
+    detail: int
+    img: Image
+}
+
+-- Running state of the stored-block zlib writer.
+shape PngStoredWriter {
+    out: ByteBuffer
+    block_left: int
+    total_left: int
+}
+
+task png_error_text(code: int) -> word {
+    if code == PNG_OK { give back "ok" }
+    if code == PNG_ERR_TRUNCATED { give back "PNG data is truncated" }
+    if code == PNG_ERR_SIGNATURE { give back "not a PNG file (bad signature)" }
+    if code == PNG_ERR_CRC { give back "PNG chunk CRC mismatch" }
+    if code == PNG_ERR_ZLIB { give back "bad zlib/DEFLATE image data" }
+    if code == PNG_ERR_UNSUPPORTED { give back "unsupported PNG feature (interlace, unknown critical chunk or colour type/depth)" }
+    if code == PNG_ERR_HEADER { give back "invalid PNG header (IHDR)" }
+    if code == PNG_ERR_TOO_LARGE { give back "PNG dimensions exceed the decoder limits" }
+    if code == PNG_ERR_DATA { give back "malformed PNG image data" }
+    if code == PNG_ERR_IO { give back "cannot read or write the PNG file" }
+    give back "unknown PNG error"
+}
+
+task png_result_ok(r: PngResult) -> bool {
+    give back r.error_code == PNG_OK
+}
+
+-- ---------------------------------------------------------------- encoder
+
+task png_put_u32be(out: ByteBuffer, v: int) -> void {
+    pilot mut o = out
+    o.write_byte((v >> 24) & 0xFF)
+    o.write_byte((v >> 16) & 0xFF)
+    o.write_byte((v >> 8) & 0xFF)
+    o.write_byte(v & 0xFF)
+}
+
+task png_put_tag(out: ByteBuffer, tag: word) -> void {
+    pilot mut o = out
+    for each i in 0..4 { o.write_byte(tag.byte_at(i)) }
+}
+
+-- Append the CRC of the chunk that starts at `start` (its length field).
+task png_end_chunk(out: ByteBuffer, start: int) -> void {
+    pilot o = out
+    pilot crc = crc32(o, start + 4, o.length() - start - 4)
+    png_put_u32be(out, crc)
+}
+
+task png_put_signature(out: ByteBuffer) -> void {
+    pilot mut o = out
+    o.write_byte(0x89)
+    o.write_byte(0x50)
+    o.write_byte(0x4E)
+    o.write_byte(0x47)
+    o.write_byte(0x0D)
+    o.write_byte(0x0A)
+    o.write_byte(0x1A)
+    o.write_byte(0x0A)
+}
+
+-- Open a new stored block when the current one is full.
+task png_stored_open(z: PngStoredWriter) -> void {
+    if z.block_left > 0 { give back }
+    pilot mut n = z.total_left
+    if n > PNG_STORED_BLOCK_MAX { n = PNG_STORED_BLOCK_MAX }
+    pilot mut o = z.out
+    if n == z.total_left { o.write_byte(1) } else { o.write_byte(0) }
+    o.write_byte(n & 0xFF)
+    o.write_byte((n >> 8) & 0xFF)
+    o.write_byte((n ^ 0xFFFF) & 0xFF)
+    o.write_byte(((n ^ 0xFFFF) >> 8) & 0xFF)
+    z.block_left = n
+}
+
+-- Append src[from .. from+n) as stored-block payload.
+task png_stored_copy(z: PngStoredWriter, src: ByteBuffer, from: int, n: int) -> void {
+    pilot mut o = z.out
+    pilot mut at = from
+    pilot mut left = n
+    repeat while left > 0 {
+        png_stored_open(z)
+        pilot mut k = left
+        if k > z.block_left { k = z.block_left }
+        pilot stop = at + k
+        repeat while at < stop {
+            o.write_byte(src.byte_at(at))
+            at += 1
+        }
+        left -= k
+        z.block_left -= k
+        z.total_left -= k
+    }
+}
+
+task png_stored_byte(z: PngStoredWriter, v: int) -> void {
+    png_stored_open(z)
+    pilot mut o = z.out
+    o.write_byte(v)
+    z.block_left -= 1
+    z.total_left -= 1
+}
+
+-- Encode an RGBA8 image as a PNG. Returns an empty buffer when the image is
+-- empty or larger than PNG_MAX_DIM on either axis (PNG forbids 0 sizes).
+task png_encode(img: Image) -> ByteBuffer {
+    pilot w = img.w
+    pilot h = img.h
+    if w < 1 or h < 1 or w > PNG_MAX_DIM or h > PNG_MAX_DIM {
+        give back ByteBuffer::new()
+    }
+    pilot px = img.px
+    pilot row_bytes = w * IMAGE_BPP
+    pilot raw_len = h * (row_bytes + 1)
+    pilot nblocks = (raw_len + PNG_STORED_BLOCK_MAX - 1) / PNG_STORED_BLOCK_MAX
+    pilot zlen = 2 + 5 * nblocks + raw_len + 4
+    pilot out = ByteBuffer::with_capacity(8 + 25 + 12 + zlen + 12)
+    pilot mut o = out
+    png_put_signature(out)
+    -- IHDR
+    pilot ihdr = o.length()
+    png_put_u32be(out, 13)
+    png_put_tag(out, "IHDR")
+    png_put_u32be(out, w)
+    png_put_u32be(out, h)
+    o.write_byte(8)
+    o.write_byte(6)
+    o.write_byte(0)
+    o.write_byte(0)
+    o.write_byte(0)
+    png_end_chunk(out, ihdr)
+    -- IDAT: zlib header, stored blocks, Adler-32 of the filtered scanlines
+    pilot idat = o.length()
+    png_put_u32be(out, zlen)
+    png_put_tag(out, "IDAT")
+    o.write_byte(0x78)
+    o.write_byte(0x01)
+    pilot z = PngStoredWriter { out: out, block_left: 0, total_left: raw_len }
+    pilot mut a = 1
+    pilot mut b = 0
+    for each y in 0..h {
+        pilot row = y * row_bytes
+        png_stored_byte(z, 0)
+        b = (b + a) % 65521
+        png_stored_copy(z, px, row, row_bytes)
+        for each i in row..(row + row_bytes) {
+            a += px.byte_at(i)
+            b += a
+        }
+        a = a % 65521
+        b = b % 65521
+    }
+    png_put_u32be(out, (b << 16) | a)
+    png_end_chunk(out, idat)
+    -- IEND
+    pilot iend = o.length()
+    png_put_u32be(out, 0)
+    png_put_tag(out, "IEND")
+    png_end_chunk(out, iend)
+    give back out
+}
+
+-- Encode and write to `path`. Returns PNG_OK or PNG_ERR_IO.
+task png_write_file(path: word, img: Image) -> int {
+    pilot mut data = png_encode(img)
+    if data.length() == 0 {
+        data.release()
+        give back PNG_ERR_IO
+    }
+    pilot t = fs::write_bytes_checked(path, data)
+    pilot good = fs::result_ok(t)
+    fs::result_release(t)
+    data.release()
+    if good { give back PNG_OK }
+    give back PNG_ERR_IO
+}
+
+-- ---------------------------------------------------------------- decoder
+
+task png_u32be(b: ByteBuffer, at: int) -> int {
+    give back (b.byte_at(at) << 24) | (b.byte_at(at + 1) << 16) | (b.byte_at(at + 2) << 8) | b.byte_at(at + 3)
+}
+
+task png_fail(code: int, detail: int) -> PngResult {
+    give back PngResult { error_code: code, detail: detail, img: image_new(0, 0) }
+}
+
+task png_channels(ctype: int) -> int {
+    if ctype == 0 { give back 1 }
+    if ctype == 2 { give back 3 }
+    if ctype == 3 { give back 1 }
+    if ctype == 4 { give back 2 }
+    if ctype == 6 { give back 4 }
+    give back 0
+}
+
+-- Legal (colour type, bit depth) pairs, PNG spec §11.2.2 table 11.1.
+task png_depth_ok(ctype: int, depth: int) -> bool {
+    if ctype == 0 { give back depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16 }
+    if ctype == 3 { give back depth == 1 or depth == 2 or depth == 4 or depth == 8 }
+    if ctype == 2 or ctype == 4 or ctype == 6 { give back depth == 8 or depth == 16 }
+    give back false
+}
+
+task png_paeth(a: int, b: int, c: int) -> int {
+    pilot p = a + b - c
+    pilot mut pa = p - a
+    pilot mut pb = p - b
+    pilot mut pc = p - c
+    if pa < 0 { pa = 0 - pa }
+    if pb < 0 { pb = 0 - pb }
+    if pc < 0 { pc = 0 - pc }
+    if pa <= pb and pa <= pc { give back a }
+    if pb <= pc { give back b }
+    give back c
+}
+
+-- Undo the scanline filters in place. Row y's filter byte sits at
+-- y*(stride+1), its bytes follow. Returns false on a filter type > 4.
+task png_unfilter(raw: ByteBuffer, h: int, stride: int, bpp: int) -> bool {
+    pilot mut r = raw
+    pilot line = stride + 1
+    for each y in 0..h {
+        pilot base = y * line + 1
+        pilot prev = base - line
+        pilot f = r.byte_at(base - 1)
+        if f == 1 {
+            for each i in bpp..stride {
+                r.set_byte(base + i, (r.byte_at(base + i) + r.byte_at(base + i - bpp)) & 0xFF)
+            }
+        } else if f == 2 {
+            if y > 0 {
+                for each i in 0..stride {
+                    r.set_byte(base + i, (r.byte_at(base + i) + r.byte_at(prev + i)) & 0xFF)
+                }
+            }
+        } else if f == 3 {
+            for each i in 0..stride {
+                pilot mut a = 0
+                pilot mut b = 0
+                if i >= bpp { a = r.byte_at(base + i - bpp) }
+                if y > 0 { b = r.byte_at(prev + i) }
+                r.set_byte(base + i, (r.byte_at(base + i) + ((a + b) >> 1)) & 0xFF)
+            }
+        } else if f == 4 {
+            for each i in 0..stride {
+                pilot mut a = 0
+                pilot mut b = 0
+                pilot mut c = 0
+                if i >= bpp { a = r.byte_at(base + i - bpp) }
+                if y > 0 {
+                    b = r.byte_at(prev + i)
+                    if i >= bpp { c = r.byte_at(prev + i - bpp) }
+                }
+                r.set_byte(base + i, (r.byte_at(base + i) + png_paeth(a, b, c)) & 0xFF)
+            }
+        } else if f != 0 {
+            give back false
+        }
+    }
+    give back true
+}
+
+-- Raw sample (not rescaled) of channel ch of pixel x in the row starting at
+-- byte `base`. 16-bit samples come back as full 16-bit values.
+task png_sample(raw: ByteBuffer, base: int, x: int, ch: int, channels: int, depth: int) -> int {
+    if depth == 8 { give back raw.byte_at(base + x * channels + ch) }
+    if depth == 16 {
+        pilot at = base + (x * channels + ch) * 2
+        give back (raw.byte_at(at) << 8) | raw.byte_at(at + 1)
+    }
+    -- 1/2/4-bit: single-channel types only, packed MSB first
+    pilot bit = x * depth
+    pilot shift = 8 - depth - (bit & 7)
+    give back (raw.byte_at(base + (bit >> 3)) >> shift) & ((1 << depth) - 1)
+}
+
+-- Rescale a raw sample to 8 bits: 16-bit keeps the high byte, low depths
+-- replicate up (v * 255 / (2^d - 1), exact for d = 1, 2, 4).
+task png_to8(v: int, depth: int) -> int {
+    if depth == 8 { give back v }
+    if depth == 16 { give back v >> 8 }
+    give back (v * 255) / ((1 << depth) - 1)
+}
+
+-- Convert unfiltered scanlines to an RGBA8 Image.
+task png_to_rgba(raw: ByteBuffer, w: int, h: int, ctype: int, depth: int, stride: int, palette: ByteBuffer, trns: ByteBuffer) -> Image {
+    pilot n = w * h * IMAGE_BPP
+    pilot mut px = ByteBuffer::with_capacity(n + 1)
+    pilot channels = png_channels(ctype)
+    pilot line = stride + 1
+    pilot pal_n = palette.length() / 3
+    pilot trns_n = trns.length()
+    -- tRNS colour key for types 0 and 2 (raw sample values)
+    pilot mut key_on = false
+    pilot mut k0 = -1
+    pilot mut k1 = -1
+    pilot mut k2 = -1
+    if ctype == 0 and trns_n >= 2 {
+        key_on = true
+        k0 = (trns.byte_at(0) << 8) | trns.byte_at(1)
+    }
+    if ctype == 2 and trns_n >= 6 {
+        key_on = true
+        k0 = (trns.byte_at(0) << 8) | trns.byte_at(1)
+        k1 = (trns.byte_at(2) << 8) | trns.byte_at(3)
+        k2 = (trns.byte_at(4) << 8) | trns.byte_at(5)
+    }
+    if ctype == 6 and depth == 8 {
+        -- fast path: rows are already RGBA8
+        for each y in 0..h {
+            pilot base = y * line + 1
+            for each i in base..(base + stride) { px.write_byte(raw.byte_at(i)) }
+        }
+        give back Image { w: w, h: h, px: px }
+    }
+    for each y in 0..h {
+        pilot base = y * line + 1
+        for each x in 0..w {
+            if ctype == 3 {
+                pilot idx = png_sample(raw, base, x, 0, 1, depth)
+                if idx < pal_n {
+                    px.write_byte(palette.byte_at(idx * 3))
+                    px.write_byte(palette.byte_at(idx * 3 + 1))
+                    px.write_byte(palette.byte_at(idx * 3 + 2))
+                } else {
+                    px.write_byte(0)
+                    px.write_byte(0)
+                    px.write_byte(0)
+                }
+                if idx < trns_n { px.write_byte(trns.byte_at(idx)) } else { px.write_byte(255) }
+            } else if ctype == 0 or ctype == 4 {
+                pilot gv = png_sample(raw, base, x, 0, channels, depth)
+                pilot g = png_to8(gv, depth)
+                px.write_byte(g)
+                px.write_byte(g)
+                px.write_byte(g)
+                if ctype == 4 {
+                    px.write_byte(png_to8(png_sample(raw, base, x, 1, channels, depth), depth))
+                } else if key_on and gv == k0 {
+                    px.write_byte(0)
+                } else {
+                    px.write_byte(255)
+                }
+            } else {
+                pilot rv = png_sample(raw, base, x, 0, channels, depth)
+                pilot gv = png_sample(raw, base, x, 1, channels, depth)
+                pilot bv = png_sample(raw, base, x, 2, channels, depth)
+                px.write_byte(png_to8(rv, depth))
+                px.write_byte(png_to8(gv, depth))
+                px.write_byte(png_to8(bv, depth))
+                if ctype == 6 {
+                    px.write_byte(png_to8(png_sample(raw, base, x, 3, channels, depth), depth))
+                } else if key_on and rv == k0 and gv == k1 and bv == k2 {
+                    px.write_byte(0)
+                } else {
+                    px.write_byte(255)
+                }
+            }
+        }
+    }
+    give back Image { w: w, h: h, px: px }
+}
+
+task png_is_signature(b: ByteBuffer) -> bool {
+    give back b.byte_at(0) == 0x89 and b.byte_at(1) == 0x50 and b.byte_at(2) == 0x4E and b.byte_at(3) == 0x47 and b.byte_at(4) == 0x0D and b.byte_at(5) == 0x0A and b.byte_at(6) == 0x1A and b.byte_at(7) == 0x0A
+}
+
+-- True when the 4 tag bytes at `at` spell `tag`.
+task png_tag_is(b: ByteBuffer, at: int, tag: word) -> bool {
+    for each i in 0..4 {
+        if b.byte_at(at + i) != tag.byte_at(i) { give back false }
+    }
+    give back true
+}
+
+task png_release2(a: ByteBuffer, b: ByteBuffer, c: ByteBuffer) -> void {
+    pilot mut x = a
+    pilot mut y = b
+    pilot mut z = c
+    x.release()
+    y.release()
+    z.release()
+}
+
+-- Decode PNG bytes into an RGBA8 Image. Check png_result_ok(r) first; on
+-- failure r.img is 0 x 0.
+task png_decode(data: ByteBuffer) -> PngResult {
+    pilot len = data.length()
+    if len < 8 { give back png_fail(PNG_ERR_TRUNCATED, 0) }
+    if not png_is_signature(data) { give back png_fail(PNG_ERR_SIGNATURE, 0) }
+    pilot mut w = 0
+    pilot mut h = 0
+    pilot mut depth = 0
+    pilot mut ctype = 0
+    pilot mut have_ihdr = false
+    pilot mut have_iend = false
+    pilot mut raw_len = 0
+    pilot mut stride = 0
+    pilot mut palette = ByteBuffer::new()
+    pilot mut trns = ByteBuffer::new()
+    pilot mut idat = ByteBuffer::new()
+    pilot mut idat_count = 0
+    pilot mut p = 8
+    repeat while not have_iend {
+        if p + 12 > len {
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_TRUNCATED, 0)
+        }
+        pilot clen = png_u32be(data, p)
+        if clen > PNG_MAX_CHUNK_LEN {
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_DATA, 0)
+        }
+        if p + 12 + clen > len {
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_TRUNCATED, 0)
+        }
+        pilot tag = p + 4
+        pilot body = p + 8
+        pilot want_crc = png_u32be(data, body + clen)
+        if crc32(data, tag, 4 + clen) != want_crc {
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_CRC, 0)
+        }
+        if not have_ihdr {
+            if not png_tag_is(data, tag, "IHDR") or clen != 13 {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_HEADER, 0)
+            }
+            w = png_u32be(data, body)
+            h = png_u32be(data, body + 4)
+            depth = data.byte_at(body + 8)
+            ctype = data.byte_at(body + 9)
+            pilot comp = data.byte_at(body + 10)
+            pilot filt = data.byte_at(body + 11)
+            pilot lace = data.byte_at(body + 12)
+            if w < 1 or h < 1 or comp != 0 or filt != 0 or lace > 1 {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_HEADER, 0)
+            }
+            if not png_depth_ok(ctype, depth) or lace == 1 {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_UNSUPPORTED, 0)
+            }
+            if w > PNG_MAX_DIM or h > PNG_MAX_DIM or w * h * IMAGE_BPP > PNG_MAX_DECODED_BYTES {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_TOO_LARGE, 0)
+            }
+            stride = (w * png_channels(ctype) * depth + 7) / 8
+            raw_len = h * (stride + 1)
+            have_ihdr = true
+        } else if png_tag_is(data, tag, "IDAT") {
+            -- a deflate stream is never much larger than its input; anything
+            -- far past that is hostile padding
+            if idat.length() + clen > 2 * raw_len + 65536 {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_TOO_LARGE, 0)
+            }
+            for each i in body..(body + clen) { idat.write_byte(data.byte_at(i)) }
+            idat_count += 1
+        } else if png_tag_is(data, tag, "PLTE") {
+            if clen % 3 != 0 or clen > 768 or clen == 0 {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_DATA, 0)
+            }
+            for each i in body..(body + clen) { palette.write_byte(data.byte_at(i)) }
+        } else if png_tag_is(data, tag, "tRNS") {
+            for each i in body..(body + clen) { trns.write_byte(data.byte_at(i)) }
+        } else if png_tag_is(data, tag, "IEND") {
+            have_iend = true
+        } else if png_tag_is(data, tag, "IHDR") {
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_HEADER, 0)
+        } else if (data.byte_at(tag) & 32) == 0 {
+            -- unknown critical chunk (upper-case first letter)
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_UNSUPPORTED, 0)
+        }
+        p = body + clen + 4
+    }
+    if idat_count == 0 or (ctype == 3 and palette.length() == 0) {
+        png_release2(palette, trns, idat)
+        give back png_fail(PNG_ERR_DATA, 0)
+    }
+    pilot s = inflate_zlib(idat, 0, idat.length(), raw_len, raw_len)
+    pilot mut raw = s.out
+    if s.error_code != INFLATE_OK {
+        pilot why = s.error_code
+        raw.release()
+        png_release2(palette, trns, idat)
+        give back png_fail(PNG_ERR_ZLIB, why)
+    }
+    if raw.length() != raw_len {
+        raw.release()
+        png_release2(palette, trns, idat)
+        give back png_fail(PNG_ERR_DATA, 0)
+    }
+    pilot mut bpp = (png_channels(ctype) * depth) / 8
+    if bpp < 1 { bpp = 1 }
+    if not png_unfilter(raw, h, stride, bpp) {
+        raw.release()
+        png_release2(palette, trns, idat)
+        give back png_fail(PNG_ERR_DATA, 0)
+    }
+    pilot img = png_to_rgba(raw, w, h, ctype, depth, stride, palette, trns)
+    raw.release()
+    png_release2(palette, trns, idat)
+    give back PngResult { error_code: PNG_OK, detail: 0, img: img }
+}
+
+-- Read and decode a PNG file. Missing/unreadable file -> PNG_ERR_IO.
+task png_read_file(path: word) -> PngResult {
+    pilot t = fs::read_bytes_ticket(path)
+    if not fs::result_ok(t) {
+        fs::result_release(t)
+        give back png_fail(PNG_ERR_IO, 0)
+    }
+    pilot mut bytes: ByteBuffer = fs::result_bytes(t)
+    fs::result_release(t)
+    pilot r = png_decode(bytes)
+    bytes.release()
+    give back r
+}

@@ -1,0 +1,26 @@
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::image::{Image, image_new, image_set_rgba, image_get, image_equal, rgba_pack, image_release}
+use self::crc::{crc32, crc32_word, adler32}
+use self::png::{PngResult, png_encode, png_decode, png_result_ok, png_error_text, PNG_OK}
+
+task gradient(w: int, h: int) -> Image {
+    pilot img = image_new(w, h)
+    for each y in 0..h {
+        for each x in 0..w {
+            image_set_rgba(img, x, y, x & 0xFF, y & 0xFF, (x + y) & 0xFF, (255 - x) & 0xFF)
+        }
+    }
+    give back img
+}
+
+task main() {
+    pilot img = gradient(256, 256)
+    pilot t0 = time::monotonic_ns()
+    pilot png = png_encode(img)
+    pilot t1 = time::monotonic_ns()
+    pilot r = png_decode(png)
+    pilot t2 = time::monotonic_ns()
+    say "encode 256: {(t1 - t0) / 1000} us, decode: {(t2 - t1) / 1000} us, bytes {png.length()}"
+    test_assert_word("decode ok", "ok", png_error_text(r.error_code))
+    test_assert("roundtrip identical", image_equal(img, r.img))
+}
