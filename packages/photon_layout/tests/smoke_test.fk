@@ -1,7 +1,11 @@
-use std::test::{test_assert, test_assert_int}
-use self::tree::{LayoutTree, layout_tree_new, box_new, row_new, add_sized, add_text, box_set_size, append_child}
+-- The snapshot machinery itself: dump format (docs/04 §6 legend) and that a
+-- wrong expectation is reported as a mismatch, so the other suites cannot
+-- pass vacuously.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::tree::{LayoutTree, layout_tree_new, box_new, row_new, add_sized, add_text, append_child}
 use self::layout::{layout_root}
-use self::dump::{dump_ascii}
+use self::dump::{dump_ascii, dump_line_at, dump_line_count, layout_snapshot_matches}
+
 task main() {
     pilot t = layout_tree_new()
     pilot root = box_new(t)
@@ -10,6 +14,16 @@ task main() {
     add_sized(t, row, 50.0, 30.0)
     add_text(t, row, "hello world")
     layout_root(t, root, 400.0, 300.0)
-    say dump_ascii(t, root)
-    test_assert("ok", true)
+    -- Row tight 400x300; children offered 0..inf x 0..300; text = 11 x 8 = 88 wide.
+    pilot expected = "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..300) -> sz=(50.0, 30.0) @(0.0, 0.0)\n" + "    [3:1] TextLeaf(\"hello world\") c=(0..inf, 0..300) -> sz=(88.0, 16.0) @(50.0, 0.0)\n"
+    test_assert("snapshot matches", layout_snapshot_matches("smoke", t, root, expected))
+    pilot d = dump_ascii(t, root)
+    test_assert_int("four lines", 4, dump_line_count(d))
+    test_assert_word("line 3", "    [2:1] Box [B] c=(0..inf, 0..300) -> sz=(50.0, 30.0) @(0.0, 0.0)", dump_line_at(d, 2))
+    test_assert_word("past the end", "", dump_line_at(d, 9))
+    -- One wrong digit must be caught (prints a diff, returns false).
+    pilot wrong = "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..300) -> sz=(50.0, 31.0) @(0.0, 0.0)\n" + "    [3:1] TextLeaf(\"hello world\") c=(0..inf, 0..300) -> sz=(88.0, 16.0) @(50.0, 0.0)\n"
+    say "(the mismatch report below is expected)"
+    test_assert("a wrong snapshot is rejected", not layout_snapshot_matches("smoke negative", t, root, wrong))
+    test_assert("a missing line is rejected", not layout_snapshot_matches("smoke short", t, root, dump_line_at(d, 0) + "\n"))
 }
