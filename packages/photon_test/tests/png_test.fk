@@ -1,7 +1,7 @@
 -- Gate 0: PNG encoder -> decoder round trips are bit-identical; checksum
 -- known answers; malformed input gives typed errors and never panics.
 use std::test::{test_assert, test_assert_int, test_assert_word}
-use self::image::{Image, image_new, image_set_rgba, image_get, image_equal, rgba_pack, image_release}
+use self::image::{Image, image_new, image_from_rgba, image_set_rgba, image_get, image_equal, rgba_pack, image_release}
 use self::crc::{crc32, crc32_word, adler32}
 use self::inflate::{inflate_error_text}
 use self::png::{PngResult, png_encode, png_decode, png_result_ok, png_error_text, png_read_file, png_write_file, PNG_OK, PNG_ERR_TRUNCATED, PNG_ERR_SIGNATURE, PNG_ERR_CRC, PNG_ERR_ZLIB, PNG_ERR_UNSUPPORTED, PNG_ERR_HEADER, PNG_ERR_TOO_LARGE, PNG_ERR_DATA, PNG_ERR_IO}
@@ -144,6 +144,12 @@ task test_encoder_layout() -> void {
     pilot mut nb = png_encode(none)
     test_assert_int("0x0 encodes to nothing", 0, nb.length())
     nb.release()
+    -- within PNG_MAX_DIM per axis but past the decoder's byte limit: refused,
+    -- so the encoder never writes a file the decoder rejects
+    pilot huge = image_from_rgba(16384, 4097, ByteBuffer::new())
+    pilot mut hb = png_encode(huge)
+    test_assert_int("past decoded byte limit encodes to nothing", 0, hb.length())
+    hb.release()
 }
 
 task test_roundtrips() -> void {

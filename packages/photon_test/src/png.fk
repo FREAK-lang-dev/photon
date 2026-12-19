@@ -145,11 +145,13 @@ task png_stored_byte(z: PngStoredWriter, v: int) -> void {
 }
 
 -- Encode an RGBA8 image as a PNG. Returns an empty buffer when the image is
--- empty or larger than PNG_MAX_DIM on either axis (PNG forbids 0 sizes).
+-- empty (PNG forbids 0 sizes), larger than PNG_MAX_DIM on either axis, or
+-- past PNG_MAX_DECODED_BYTES: the encoder accepts exactly what the decoder
+-- reads back, so a golden it writes is always readable.
 task png_encode(img: Image) -> ByteBuffer {
     pilot w = img.w
     pilot h = img.h
-    if w < 1 or h < 1 or w > PNG_MAX_DIM or h > PNG_MAX_DIM {
+    if w < 1 or h < 1 or w > PNG_MAX_DIM or h > PNG_MAX_DIM or w * h * IMAGE_BPP > PNG_MAX_DECODED_BYTES {
         give back ByteBuffer::new()
     }
     pilot px = img.px
