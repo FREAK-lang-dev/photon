@@ -37,17 +37,19 @@ Phase 0 (photon_core + photon_test PNG/Diff)
 ## Phase 0: Bedrock Primitives & Verification Harness
 **Packages:** `photon_core`, `photon_test` (foundation)
 
-- [ ] `photon_core::math`: `Vec2`, `Vec4`, `Size`, `Point`, `Rect`, `EdgeInsets`, `CornerRadii`, `Mat3` (2D affine), `Color` (sRGB ↔ premultiplied RGBA8, hex parsing, lerp).
-- [ ] `photon_core::arena`: `SlotMap<T>` with 64-bit generational handles (`index: u32`, `gen: u32`), free-list reuse, `get`, `get_mut`, `insert`, `remove`, `contains`.
-- [ ] `photon_core::bump`: `FrameArena` linear bump allocator with alignment support and $O(1)$ `reset()`.
-- [ ] `photon_core::bytes`: Safe big-endian `ByteReader` (`read_u8`, `read_u16_be`, `read_i16_be`, `read_u32_be`, `read_i32_be`, `slice`) + UTF-8 decoder/encoder + grapheme cluster boundary iterator (UAX #29 core).
-- [ ] `photon_core::abi`: Frozen cross-module structs from `docs/08_STRUCT_CONTRACTS_AND_ABI.md` + compile-time/runtime `size_of` & `offset_of` assertion suite.
-- [ ] `photon_test::png`: Pure-FREAK PNG encoder (CRC32 + Adler32 + Stored/Deflate zlib blocks) and PNG decoder for golden comparisons.
-- [ ] `photon_test::diff`: Pixel-diff engine outputting `mismatch_pixels`, `mismatch_percent`, `max_channel_delta`, `mismatch_bbox`, sample failures, and visual diff heatmap PNG.
+- [x] `photon_core::math`: `Vec2`, `Vec4`, `Size`, `Point`, `Rect`, `EdgeInsets`, `CornerRadii`, `Mat3` (2D affine), `Color` (sRGB ↔ premultiplied RGBA8, hex parsing, lerp).
+- [x] `photon_core::arena`: `SlotMap<T>` with 64-bit generational handles (`index: u32`, `gen: u32`), free-list reuse, `get`, `get_mut`, `insert`, `remove`, `contains`.
+- [x] `photon_core::bump`: `FrameArena` linear bump allocator with alignment support and $O(1)$ `reset()`.
+- [x] `photon_core::bytes`: Safe big-endian `ByteReader` (`read_u8`, `read_u16_be`, `read_i16_be`, `read_u32_be`, `read_i32_be`, `slice`) + UTF-8 decoder/encoder + grapheme cluster boundary iterator (UAX #29 core).
+- [x] `photon_core::abi`: Frozen cross-module structs from `docs/08_STRUCT_CONTRACTS_AND_ABI.md` + compile-time/runtime `size_of` & `offset_of` assertion suite.
+- [x] `photon_test::png`: Pure-FREAK PNG encoder (CRC32 + Adler32 + Stored/Deflate zlib blocks) and PNG decoder for golden comparisons.
+- [x] `photon_test::diff`: Pixel-diff engine outputting `mismatch_pixels`, `mismatch_percent`, `max_channel_delta`, `mismatch_bbox`, sample failures, and visual diff heatmap PNG.
 
 **Gate 0 Exit Criteria:**
 - 100% unit tests pass for `SlotMap` (ABA generation safety test), `Rect` intersection/union, `Color` premultiply roundtrip, and `ByteReader` OOB rejection.
 - PNG encoder → PNG decoder roundtrip test produces bit-identical RGBA8 buffers on synthetic 256×256 gradient images.
+
+**Gate 0 status: PASSED** on FREAK 0.16.1, LLVM and C backends (`tools/test_all.sh`, `tools/test_all.sh --c`): `photon_core` arena/color/math/bytes/utf8/abi suites and `photon_test` png/decode_fixtures/diff/golden suites.
 
 ---
 
