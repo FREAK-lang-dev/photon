@@ -239,6 +239,7 @@ task abi_self_check() -> int {
     pilot buf = ByteBuffer::new()
     quad_encode(abi_probe_quad(), buf)
     abi_expect("size_of QuadInstance", buf.length(), QUAD_INSTANCE_SIZE)
+    abi_expect("align_of QuadInstance", QUAD_INSTANCE_ALIGN, 16)
     abi_expect("align_of QuadInstance divides size", QUAD_INSTANCE_SIZE % QUAD_INSTANCE_ALIGN, 0)
     abi_expect("offset_of bounds", QI_OFF_BOUNDS, 0)
     abi_expect("offset_of content_rect", QI_OFF_CONTENT_RECT, 16)
