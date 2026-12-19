@@ -59,6 +59,11 @@ This is the flat, cache-friendly layout the bible asks for (§1.2, §5.1), spell
 * Names that are keywords and cannot be used as identifiers: `max min done got ok check err move copy as in on back me form final result times some or route only plus repeat`.
 * `{x}` inside a string literal is interpolation; write `"{\""` style or concatenate.
 * `num.to_int()` truncates toward zero; `int / int` truncates toward zero; `%` keeps the dividend's sign.
+* Mutable module globals (`pilot mut`) cannot be listed in `[exports]`; export a getter task instead (`utf8_decoded_len()`). `fixed pilot` constants export fine.
+* A `word` is always valid UTF-8 without NUL bytes: `ByteBuffer.to_word()` on anything else does not give you those bytes back. Raw byte work (files, clipboard, IME) stays in `ByteBuffer`.
+* `std::test::test_assert_int(name, expected, actual)` prints its 2nd argument as "expected"; equality is symmetric, so only the failure message depends on the order.
+* `err` cannot be a field name and `got` cannot be a binding name.
+* A library package must declare at least one `[modules]` entry, and a module's `use self::x` imports must be listed above it.
 * No FFI callbacks into FREAK yet (`docs/native-ffi.md` in Freak-lang): a Win32 `WndProc` needs either the upstream callback feature or a tiny C trampoline. Tracked for Phase 1A.
 
 ## 5. Tests
