@@ -1,0 +1,250 @@
+-- photon_test::diff: counts, bbox, quadrants, samples, JSON shape, heatmap.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::image::{Image, image_new, image_set_rgba, image_set, image_get, image_clone, image_fill, rgba_pack, image_release}
+use self::diff::{DiffReport, diff_images, diff_images_ratio, diff_passed, diff_bbox_x, diff_bbox_y, diff_bbox_w, diff_bbox_h, diff_sample_x, diff_sample_y, diff_sample_expected, diff_sample_actual, diff_mismatch_percent_text, diff_report_json, diff_summary, diff_heatmap, diff_report_release, diff_json_string, DIFF_DEFAULT_TOL}
+
+task pattern(w: int, h: int) -> Image {
+    pilot img = image_new(w, h)
+    for each y in 0..h {
+        for each x in 0..w {
+            image_set_rgba(img, x, y, 50, (x * 13) & 0xFF, (y * 29) & 0xFF, 255)
+        }
+    }
+    give back img
+}
+
+task contains(hay: word, needle: word) -> bool {
+    pilot n = needle.length()
+    pilot m = hay.length()
+    if n == 0 { give back true }
+    pilot mut i = 0
+    repeat while i + n <= m {
+        if hay.substring(i, n) == needle { give back true }
+        i += 1
+    }
+    give back false
+}
+
+task expect_has(label: word, hay: word, needle: word) -> void {
+    if not contains(hay, needle) {
+        say "---- JSON ----"
+        say hay
+        say "---- missing: " + needle
+    }
+    test_assert(label, contains(hay, needle))
+}
+
+task test_identical() -> void {
+    pilot e = pattern(16, 10)
+    pilot a = image_clone(e)
+    pilot r = diff_images(a, e, DIFF_DEFAULT_TOL)
+    test_assert("identical passes", diff_passed(r))
+    test_assert_int("identical mismatches", 0, r.mismatch_pixels)
+    test_assert_int("identical near", 0, r.near_pixels)
+    test_assert_int("identical max delta", 0, r.max_channel_delta)
+    test_assert_int("identical total", 160, r.total_pixels)
+    test_assert_int("identical bbox w", 0, diff_bbox_w(r))
+    test_assert_int("identical bbox h", 0, diff_bbox_h(r))
+    test_assert_int("identical samples", 0, r.sample_count)
+    test_assert_word("identical percent", "0.000", diff_mismatch_percent_text(r))
+    pilot j = diff_report_json(r, "identical", 0, "", "")
+    expect_has("json PASS", j, "\"status\": \"PASS\"")
+    expect_has("json empty samples", j, "\"sample_failures\": [],")
+    expect_has("json empty bbox", j, "\"mismatch_bbox\": " + "{" + " \"x\": 0, \"y\": 0, \"w\": 0, \"h\": 0 }")
+    expect_has("json empty artifacts", j, "\"artifacts\": " + "{" + "}")
+    test_assert_word("summary", "PASS identical: 0 of 160 pixels differ (tol 2, max delta 0)", diff_summary(r, "identical", 0))
+    diff_report_release(r)
+    image_release(a)
+    image_release(e)
+}
+
+task test_within_tolerance() -> void {
+    pilot e = pattern(16, 10)
+    pilot a = image_clone(e)
+    image_set_rgba(a, 3, 2, 51, (3 * 13) & 0xFF, 58, 255)
+    pilot r = diff_images(a, e, 2)
+    test_assert("off by 1 passes at tol 2", diff_passed(r))
+    test_assert_int("off by 1 mismatches", 0, r.mismatch_pixels)
+    test_assert_int("off by 1 near", 1, r.near_pixels)
+    test_assert_int("off by 1 max delta", 1, r.max_channel_delta)
+    diff_report_release(r)
+    pilot strict = diff_images(a, e, 0)
+    test_assert("off by 1 fails at tol 0", not diff_passed(strict))
+    test_assert_int("strict mismatches", 1, strict.mismatch_pixels)
+    test_assert_int("strict bbox x", 3, diff_bbox_x(strict))
+    test_assert_int("strict bbox y", 2, diff_bbox_y(strict))
+    test_assert_int("strict bbox w", 1, diff_bbox_w(strict))
+    test_assert_int("strict top-left", 1, strict.q_top_left)
+    diff_report_release(strict)
+    -- heatmap: (3,2) dark red at tol 2, magenta at tol 0, black elsewhere
+    pilot hm = diff_heatmap(a, e, 2)
+    test_assert_int("heatmap near", rgba_pack(128, 0, 0, 255), image_get(hm, 3, 2))
+    test_assert_int("heatmap match", rgba_pack(0, 0, 0, 255), image_get(hm, 0, 0))
+    pilot hm0 = diff_heatmap(a, e, 0)
+    test_assert_int("heatmap mismatch", rgba_pack(255, 0, 255, 255), image_get(hm0, 3, 2))
+    test_assert_int("heatmap size", 16, hm0.w)
+    image_release(hm)
+    image_release(hm0)
+    image_release(a)
+    image_release(e)
+}
+
+-- 4x2 block at x 7..10, y 4..5 with R off by 100. Quadrant split is at
+-- x = 8, y = 5, so the block lands 1/3/1/3 across TL/TR/BL/BR.
+task test_block() -> void {
+    pilot e = pattern(16, 10)
+    pilot a = image_clone(e)
+    for each y in 4..6 {
+        for each x in 7..11 {
+            image_set_rgba(a, x, y, 150, (x * 13) & 0xFF, (y * 29) & 0xFF, 255)
+        }
+    }
+    pilot r = diff_images(a, e, 2)
+    test_assert("block fails", not diff_passed(r))
+    test_assert_int("block mismatches", 8, r.mismatch_pixels)
+    test_assert_int("block max delta", 100, r.max_channel_delta)
+    test_assert_int("block bbox x", 7, diff_bbox_x(r))
+    test_assert_int("block bbox y", 4, diff_bbox_y(r))
+    test_assert_int("block bbox w", 4, diff_bbox_w(r))
+    test_assert_int("block bbox h", 2, diff_bbox_h(r))
+    test_assert_int("block top_left", 1, r.q_top_left)
+    test_assert_int("block top_right", 3, r.q_top_right)
+    test_assert_int("block bottom_left", 1, r.q_bottom_left)
+    test_assert_int("block bottom_right", 3, r.q_bottom_right)
+    test_assert_word("block percent", "5.000", diff_mismatch_percent_text(r))
+    test_assert_int("block samples", 8, r.sample_count)
+    -- samples in scan order: (7,4) (8,4) (9,4) (10,4) (7,5) ...
+    test_assert_int("sample 0 x", 7, diff_sample_x(r, 0))
+    test_assert_int("sample 0 y", 4, diff_sample_y(r, 0))
+    test_assert_int("sample 3 x", 10, diff_sample_x(r, 3))
+    test_assert_int("sample 4 x", 7, diff_sample_x(r, 4))
+    test_assert_int("sample 4 y", 5, diff_sample_y(r, 4))
+    test_assert_int("sample 0 expected", rgba_pack(50, 91, 116, 255), diff_sample_expected(r, 0))
+    test_assert_int("sample 0 actual", rgba_pack(150, 91, 116, 255), diff_sample_actual(r, 0))
+    pilot j = diff_report_json(r, "block_test", 0, "test_out/block_test_actual.png", "test_out/block_test_diff.png")
+    expect_has("json FAIL", j, "\"status\": \"FAIL\"")
+    expect_has("json name", j, "\"test_name\": \"block_test\"")
+    expect_has("json dims", j, "\"dimensions\": [16, 10]")
+    expect_has("json total", j, "\"total_pixels\": 160,")
+    expect_has("json mismatch", j, "\"mismatch_pixels\": 8,")
+    expect_has("json percent", j, "\"mismatch_percent\": 5.000,")
+    expect_has("json max delta", j, "\"max_channel_delta\": 100,")
+    expect_has("json bbox", j, "\"mismatch_bbox\": " + "{" + " \"x\": 7, \"y\": 4, \"w\": 4, \"h\": 2 }")
+    expect_has("json quadrants", j, "\"quadrant_breakdown\": " + "{" + " \"top_left\": 1, \"top_right\": 3, \"bottom_left\": 1, \"bottom_right\": 3 }")
+    expect_has("json sample", j, "{" + " \"x\": 7, \"y\": 4, \"expected\": [50, 91, 116, 255], \"actual\": [150, 91, 116, 255], \"delta\": [100, 0, 0, 0] }")
+    expect_has("json vulkan", j, "\"vulkan_validation_errors\": 0,")
+    expect_has("json actual artifact", j, "\"actual\": \"test_out/block_test_actual.png\",")
+    expect_has("json diff artifact", j, "\"diff\": \"test_out/block_test_diff.png\"")
+    test_assert("json closes", j.substring(j.length() - 1, 1) == "}")
+    say j
+    -- outlier ratio: 8 of 160 = 5%
+    pilot ok5 = diff_images_ratio(a, e, 2, 0.05)
+    test_assert_int("ratio 5% allows 8", 8, ok5.allowed_mismatch)
+    test_assert("ratio 5% passes", diff_passed(ok5))
+    pilot no4 = diff_images_ratio(a, e, 2, 0.04)
+    test_assert("ratio 4% fails", not diff_passed(no4))
+    -- validation errors force FAIL even when pixels pass
+    pilot vj = diff_report_json(ok5, "gpu", 3, "", "")
+    expect_has("vulkan errors fail", vj, "\"status\": \"FAIL\"")
+    expect_has("vulkan count", vj, "\"vulkan_validation_errors\": 3,")
+    diff_report_release(ok5)
+    diff_report_release(no4)
+    -- heatmap of the block
+    pilot hm = diff_heatmap(a, e, 2)
+    test_assert_int("block heatmap inside", rgba_pack(255, 0, 255, 255), image_get(hm, 8, 5))
+    test_assert_int("block heatmap outside", rgba_pack(0, 0, 0, 255), image_get(hm, 6, 4))
+    image_release(hm)
+    diff_report_release(r)
+    image_release(a)
+    image_release(e)
+}
+
+task test_spread_samples() -> void {
+    pilot e = pattern(16, 10)
+    pilot a = image_clone(e)
+    image_fill(a, rgba_pack(255, 255, 255, 0))
+    pilot r = diff_images(a, e, 2)
+    test_assert_int("all mismatch", 160, r.mismatch_pixels)
+    test_assert_int("quadrants sum", 160, r.q_top_left + r.q_top_right + r.q_bottom_left + r.q_bottom_right)
+    test_assert_int("quadrant tl", 40, r.q_top_left)
+    test_assert_int("spread samples", 8, r.sample_count)
+    -- ordinals 0, 20, 40, ... 140 -> (0,0) (4,1) (8,2) ... (12,8)
+    test_assert_int("spread 0 x", 0, diff_sample_x(r, 0))
+    test_assert_int("spread 1 x", 4, diff_sample_x(r, 1))
+    test_assert_int("spread 1 y", 1, diff_sample_y(r, 1))
+    test_assert_int("spread 7 x", 12, diff_sample_x(r, 7))
+    test_assert_int("spread 7 y", 8, diff_sample_y(r, 7))
+    test_assert_word("spread percent", "100.000", diff_mismatch_percent_text(r))
+    test_assert_int("bbox full w", 16, diff_bbox_w(r))
+    test_assert_int("bbox full h", 10, diff_bbox_h(r))
+    diff_report_release(r)
+    image_release(a)
+    image_release(e)
+}
+
+task test_dimension_mismatch() -> void {
+    pilot e = pattern(16, 10)
+    pilot a = pattern(15, 10)
+    pilot r = diff_images(a, e, 2)
+    test_assert("size mismatch fails", not diff_passed(r))
+    test_assert("dims flag", not r.dims_match)
+    test_assert_int("size mismatch counts frame", 150, r.mismatch_pixels)
+    test_assert_int("size mismatch max delta", 255, r.max_channel_delta)
+    test_assert_int("size mismatch samples", 0, r.sample_count)
+    pilot j = diff_report_json(r, "dims", 0, "", "")
+    expect_has("dims FAIL", j, "\"status\": \"FAIL\"")
+    expect_has("dims error", j, "\"error\": \"dimension_mismatch\"")
+    expect_has("dims expected", j, "\"expected_dimensions\": [16, 10]")
+    expect_has("dims actual", j, "\"dimensions\": [15, 10]")
+    pilot hm = diff_heatmap(a, e, 2)
+    test_assert_int("dims heatmap w", 16, hm.w)
+    test_assert_int("dims heatmap magenta", rgba_pack(255, 0, 255, 255), image_get(hm, 15, 9))
+    image_release(hm)
+    diff_report_release(r)
+    pilot z = image_new(0, 0)
+    pilot rz = diff_images(z, e, 2)
+    test_assert("empty vs frame fails", not diff_passed(rz))
+    test_assert_word("empty percent", "100.000", diff_mismatch_percent_text(rz))
+    diff_report_release(rz)
+    pilot rzz = diff_images(z, image_new(0, 0), 2)
+    test_assert("empty vs empty passes", diff_passed(rzz))
+    diff_report_release(rzz)
+    image_release(a)
+    image_release(e)
+}
+
+-- docs/07 §3.2 example numbers: 1240 of 800x600 -> 0.258 %.
+task test_spec_percent() -> void {
+    pilot e = image_new(800, 600)
+    image_fill(e, rgba_pack(42, 38, 68, 255))
+    pilot a = image_clone(e)
+    for each y in 120..130 {
+        for each x in 160..284 { image_set_rgba(a, x, y, 11, 11, 16, 255) }
+    }
+    pilot t0 = time::monotonic_ns()
+    pilot r = diff_images(a, e, 2)
+    pilot t1 = time::monotonic_ns()
+    say "diff 800x600: " + word_from_int((t1 - t0) / 1000) + " us"
+    test_assert_int("spec mismatch", 1240, r.mismatch_pixels)
+    test_assert_word("spec percent", "0.258", diff_mismatch_percent_text(r))
+    test_assert_int("spec max delta", 52, r.max_channel_delta)
+    test_assert_int("spec top_left", 1240, r.q_top_left)
+    test_assert_int("spec sample 0 x", 160, diff_sample_x(r, 0))
+    -- 1240 mismatches -> samples at ordinals 0, 155, 310 ... (124 per row)
+    test_assert_int("spec sample 1 x", 160 + 31, diff_sample_x(r, 1))
+    test_assert_int("spec sample 1 y", 121, diff_sample_y(r, 1))
+    diff_report_release(r)
+    image_release(a)
+    image_release(e)
+}
+
+task main() {
+    test_assert_word("json escape", "\"a\\\"b\\\\c\\nd\"", diff_json_string("a\"b\\c\nd"))
+    test_identical()
+    test_within_tolerance()
+    test_block()
+    test_spread_samples()
+    test_dimension_mismatch()
+    test_spec_percent()
+    say "diff_test: all checks passed"
+}
