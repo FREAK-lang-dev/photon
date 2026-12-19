@@ -1,0 +1,111 @@
+use std::test::{test_assert, test_assert_int}
+use self::arena::{SlotMap, slot_map_new, slot_insert, slot_remove, slot_contains, slot_index_checked, slot_live_count, slot_capacity, slot_live_at, slot_handle_at, slot_clear, slot_debug_set_gen, handle_make, handle_index, handle_gen, handle_is_null, HANDLE_NULL, SLOT_GEN_MAX}
+
+-- A tiny arena module in the documented style: payload columns indexed by handle_index.
+pilot mut names: List<word> = []
+
+task put_name(m: SlotMap, text: word) -> int {
+    pilot id = slot_insert(m)
+    pilot i = handle_index(id)
+    repeat while names.length() <= i { names.push("") }
+    names[i] = text
+    give back id
+}
+
+task name_of(m: SlotMap, id: int) -> word {
+    pilot i = slot_index_checked(m, id)
+    if i < 0 { give back "<stale>" }
+    give back names[i]
+}
+
+task handles() -> void {
+    pilot h = handle_make(7, 3)
+    test_assert_int("index bits", handle_index(h), 7)
+    test_assert_int("gen bits", handle_gen(h), 3)
+    test_assert_int("layout = index | gen << 32", h, 12884901895)
+    test_assert("null", handle_is_null(HANDLE_NULL))
+    test_assert("index 0 gen 1 is not null", not handle_is_null(handle_make(0, 1)))
+    pilot big = handle_make(4294967295, 4294967295)
+    test_assert_int("max index", handle_index(big), 4294967295)
+    test_assert_int("max gen survives sign bit", handle_gen(big), 4294967295)
+}
+
+task aba() -> void {
+    pilot m = slot_map_new()
+    pilot a = put_name(m, "alpha")
+    pilot b = put_name(m, "beta")
+    test_assert_int("first index", handle_index(a), 0)
+    test_assert_int("first gen is 1", handle_gen(a), 1)
+    test_assert("contains a", slot_contains(m, a))
+    test_assert_int("live 2", slot_live_count(m), 2)
+    test_assert("remove a", slot_remove(m, a))
+    test_assert("a stale", not slot_contains(m, a))
+    test_assert("double remove refused", not slot_remove(m, a))
+    -- ABA: the freed slot is reused, but with a new generation.
+    pilot c = put_name(m, "gamma")
+    test_assert_int("slot reused", handle_index(c), handle_index(a))
+    test_assert_int("generation bumped", handle_gen(c), 2)
+    test_assert("old handle still stale", not slot_contains(m, a))
+    test_assert("old handle reads nothing", name_of(m, a) == "<stale>")
+    test_assert("new handle reads new payload", name_of(m, c) == "gamma")
+    test_assert("b untouched", name_of(m, b) == "beta")
+    test_assert_int("live 2 again", slot_live_count(m), 2)
+    test_assert_int("capacity 2", slot_capacity(m), 2)
+    test_assert("null never contained", not slot_contains(m, HANDLE_NULL))
+    test_assert("gen 0 never contained", not slot_contains(m, handle_make(1, 0)))
+    test_assert("out of range index", not slot_contains(m, handle_make(99, 1)))
+    test_assert("future generation", not slot_contains(m, handle_make(1, 2)))
+    test_assert_int("checked index stale", slot_index_checked(m, a), -1)
+}
+
+task free_list() -> void {
+    pilot m = slot_map_new()
+    pilot mut ids: List<int> = []
+    for each i in 0..100 {
+        ids.push(slot_insert(m))
+    }
+    -- Free every odd slot, then refill: LIFO reuse, no new slots.
+    pilot mut i = 1
+    repeat while i < 100 {
+        slot_remove(m, ids[i])
+        i += 2
+    }
+    test_assert_int("half live", slot_live_count(m), 50)
+    for each k in 0..50 {
+        pilot id = slot_insert(m)
+        test_assert("reused odd slot", handle_index(id) % 2 == 1)
+        test_assert("reused with gen 2", handle_gen(id) == 2)
+    }
+    test_assert_int("no growth", slot_capacity(m), 100)
+    test_assert_int("full", slot_live_count(m), 100)
+    pilot mut seen = 0
+    for each s in 0..slot_capacity(m) {
+        if slot_live_at(m, s) {
+            if slot_contains(m, slot_handle_at(m, s)) { seen += 1 }
+        }
+    }
+    test_assert_int("slot-order iteration sees all", seen, 100)
+    pilot old = ids[0]
+    slot_clear(m)
+    test_assert_int("clear empties", slot_live_count(m), 0)
+    test_assert("clear stales old handles", not slot_contains(m, old))
+    test_assert_int("handle at dead slot", slot_handle_at(m, 0), HANDLE_NULL)
+}
+
+task retirement() -> void {
+    pilot m = slot_map_new()
+    pilot a = slot_insert(m)
+    pilot top = slot_debug_set_gen(m, a, SLOT_GEN_MAX)
+    test_assert("max generation is live", slot_contains(m, top))
+    test_assert("remove at ceiling", slot_remove(m, top))
+    pilot b = slot_insert(m)
+    test_assert("retired slot never reused", handle_index(b) != handle_index(a))
+    test_assert("retired handle stale", not slot_contains(m, top))
+}
+
+task main() {
+    handles()
+    aba()
+    free_list()
+    retirement()
+}

@@ -7,8 +7,15 @@ description = "Photon bedrock: geometry, colour, generational slot maps, frame a
 [modules]
 f32 = "src/f32.fk"
 math = "src/math.fk"
+color = "src/color.fk"
+bytes = "src/bytes.fk"
+arena = "src/arena.fk"
+bump = "src/bump.fk"
 
 [exports]
 
 [tests]
 math = "tests/math_test.fk"
+color = "tests/color_test.fk"
+arena = "tests/arena_test.fk"
+bytes = "tests/bytes_test.fk"
