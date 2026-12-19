@@ -756,6 +756,7 @@ task destroy_subtree(t: LayoutTree, root: int) -> int {
     repeat while k >= 0 {
         pilot i = order[k]
         if slot_remove(t.slots, ln_self[i]) { freed += 1 }
+        ln_self[i] = 0
         ln_parent[i] = 0
         ln_first[i] = 0
         ln_last[i] = 0
@@ -956,12 +957,38 @@ task node_last_max_h(t: LayoutTree, id: int) -> num {
 
 -- Mark every live node dirty WITHOUT queueing (used before a forced full
 -- layout from the root, e.g. the benchmark or a DPI change).
+-- Freed rows have ln_self = 0 (destroy_subtree), so no slot lookup is needed.
 task layout_invalidate_all(t: LayoutTree) -> void {
     for each i in 0..ln_flags.length() {
-        if slot_contains(t.slots, ln_self[i]) {
+        if ln_self[i] != 0 {
             ln_flags[i] = ln_flags[i] | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT
         }
     }
+}
+
+-- Mark every node of a subtree dirty (e.g. a theme or DPI change inside it)
+-- and schedule it: descendants are flagged directly, the subtree root goes
+-- through mark_needs_layout so its boundary is queued.
+task layout_invalidate_subtree(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot ri = handle_index(id)
+    pilot base = walk.length()
+    pilot mut c0 = ln_first[ri]
+    repeat while c0 != 0 {
+        walk.push(c0 & IDX_MASK)
+        c0 = ln_next[c0 & IDX_MASK]
+    }
+    repeat while walk.length() > base {
+        pilot cur = walk.pop()
+        ln_flags[cur] = ln_flags[cur] | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT
+        pilot mut c = ln_first[cur]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            walk.push(ci)
+            c = ln_next[ci]
+        }
+    }
+    mark_idx(ri)
 }
 
 -- ------------------------------------------------------------ config setters
