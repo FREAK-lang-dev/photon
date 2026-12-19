@@ -1,0 +1,224 @@
+-- photon_core::bytes: a bounds-checked big-endian ByteReader (for .ttf and
+-- .png parsing) and little-endian put/get helpers (for host and GPU structs).
+--
+-- AGENTS.md §1.7: never panic on malformed input. ByteReader keeps a sticky
+-- error code: the first out-of-bounds read sets `error_code`, returns 0, and
+-- every later read also returns 0 until the caller checks. Check
+-- `reader_failed(r)` once after a batch of reads instead of after each one.
+
+fixed pilot BR_OK: int = 0
+fixed pilot BR_ERR_OUT_OF_BOUNDS: int = 1
+fixed pilot BR_ERR_BAD_RANGE: int = 2
+
+-- A window [base, limit) over `buf`. `pos` is absolute.
+shape ByteReader {
+    buf: ByteBuffer
+    base: int
+    limit: int
+    pos: int
+    error_code: int
+}
+
+task br_error_text(code: int) -> word {
+    if code == BR_OK { give back "ok" }
+    if code == BR_ERR_OUT_OF_BOUNDS { give back "read past the end of the data" }
+    if code == BR_ERR_BAD_RANGE { give back "slice range outside the data" }
+    give back "unknown byte reader error"
+}
+
+task reader_new(buf: ByteBuffer) -> ByteReader {
+    give back ByteReader { buf: buf, base: 0, limit: buf.length(), pos: 0, error_code: BR_OK }
+}
+
+-- A reader over buf[start, start+len). A bad range gives an empty reader
+-- that is already failed with BR_ERR_BAD_RANGE.
+task reader_range(buf: ByteBuffer, start: int, len: int) -> ByteReader {
+    pilot n = buf.length()
+    if start < 0 or len < 0 or start > n or len > n - start {
+        give back ByteReader { buf: buf, base: 0, limit: 0, pos: 0, error_code: BR_ERR_BAD_RANGE }
+    }
+    give back ByteReader { buf: buf, base: start, limit: start + len, pos: start, error_code: BR_OK }
+}
+
+task reader_len(r: ByteReader) -> int {
+    give back r.limit - r.base
+}
+
+-- Position relative to the window start.
+task reader_offset(r: ByteReader) -> int {
+    give back r.pos - r.base
+}
+
+task reader_remaining(r: ByteReader) -> int {
+    give back r.limit - r.pos
+}
+
+task reader_failed(r: ByteReader) -> bool {
+    give back r.error_code != BR_OK
+}
+
+-- Reserve `n` bytes at the cursor; false (and sticky error) if they are not there.
+task br_take(r: ByteReader, n: int) -> bool {
+    if r.error_code != BR_OK { give back false }
+    if n < 0 or n > r.limit - r.pos {
+        r.error_code = BR_ERR_OUT_OF_BOUNDS
+        r.pos = r.limit
+        give back false
+    }
+    give back true
+}
+
+task read_u8(r: ByteReader) -> int {
+    if not br_take(r, 1) { give back 0 }
+    pilot v = r.buf.byte_at(r.pos)
+    r.pos += 1
+    give back v
+}
+
+task read_u16_be(r: ByteReader) -> int {
+    if not br_take(r, 2) { give back 0 }
+    pilot b = r.buf
+    pilot p = r.pos
+    r.pos += 2
+    give back (b.byte_at(p) << 8) | b.byte_at(p + 1)
+}
+
+task read_i16_be(r: ByteReader) -> int {
+    pilot v = read_u16_be(r)
+    if v >= 32768 { give back v - 65536 }
+    give back v
+}
+
+task read_u32_be(r: ByteReader) -> int {
+    if not br_take(r, 4) { give back 0 }
+    pilot b = r.buf
+    pilot p = r.pos
+    r.pos += 4
+    give back (b.byte_at(p) << 24) | (b.byte_at(p + 1) << 16) | (b.byte_at(p + 2) << 8) | b.byte_at(p + 3)
+}
+
+task read_i32_be(r: ByteReader) -> int {
+    pilot v = read_u32_be(r)
+    if v >= 2147483648 { give back v - 4294967296 }
+    give back v
+}
+
+-- TrueType 16.16 fixed point as a num.
+task read_fixed_16_16(r: ByteReader) -> num {
+    give back read_i32_be(r).to_num() / 65536.0
+}
+
+-- TrueType F2DOT14 (signed 2.14) as a num.
+task read_f2dot14(r: ByteReader) -> num {
+    give back read_i16_be(r).to_num() / 16384.0
+}
+
+task reader_skip(r: ByteReader, n: int) -> bool {
+    if not br_take(r, n) { give back false }
+    r.pos += n
+    give back true
+}
+
+-- Move to `offset` (relative to the window start). Out of range fails sticky.
+task reader_seek(r: ByteReader, offset: int) -> bool {
+    if r.error_code != BR_OK { give back false }
+    if offset < 0 or offset > r.limit - r.base {
+        r.error_code = BR_ERR_OUT_OF_BOUNDS
+        r.pos = r.limit
+        give back false
+    }
+    r.pos = r.base + offset
+    give back true
+}
+
+-- A child reader over [offset, offset+len) of this window (relative
+-- offsets). Never reads outside the parent window; a bad range gives a failed
+-- empty reader and leaves the parent untouched.
+task reader_slice(r: ByteReader, offset: int, len: int) -> ByteReader {
+    pilot span = r.limit - r.base
+    if r.error_code != BR_OK or offset < 0 or len < 0 or offset > span or len > span - offset {
+        give back ByteReader { buf: r.buf, base: 0, limit: 0, pos: 0, error_code: BR_ERR_BAD_RANGE }
+    }
+    pilot start = r.base + offset
+    give back ByteReader { buf: r.buf, base: start, limit: start + len, pos: start, error_code: BR_OK }
+}
+
+-- ---------------------------------------------------------------- random access
+-- Peeks at a relative offset without moving the cursor; out of range gives 0
+-- and sets the sticky error.
+
+task peek_u16_be(r: ByteReader, offset: int) -> int {
+    if r.error_code != BR_OK { give back 0 }
+    if offset < 0 or offset + 2 > r.limit - r.base {
+        r.error_code = BR_ERR_OUT_OF_BOUNDS
+        give back 0
+    }
+    pilot p = r.base + offset
+    give back (r.buf.byte_at(p) << 8) | r.buf.byte_at(p + 1)
+}
+
+task peek_u32_be(r: ByteReader, offset: int) -> int {
+    if r.error_code != BR_OK { give back 0 }
+    if offset < 0 or offset + 4 > r.limit - r.base {
+        r.error_code = BR_ERR_OUT_OF_BOUNDS
+        give back 0
+    }
+    pilot p = r.base + offset
+    pilot b = r.buf
+    give back (b.byte_at(p) << 24) | (b.byte_at(p + 1) << 16) | (b.byte_at(p + 2) << 8) | b.byte_at(p + 3)
+}
+
+-- ---------------------------------------------------------------- little-endian writers
+-- Host memory and GPU buffers are little-endian (BIBLE §4.5).
+
+task push_u8(buf: ByteBuffer, v: int) -> void {
+    pilot mut b = buf
+    b.write_byte(v & 255)
+}
+
+task push_u16_le(buf: ByteBuffer, v: int) -> void {
+    pilot mut b = buf
+    b.write_byte(v & 255)
+    b.write_byte((v >> 8) & 255)
+}
+
+task push_u32_le(buf: ByteBuffer, v: int) -> void {
+    pilot mut b = buf
+    b.write_byte(v & 255)
+    b.write_byte((v >> 8) & 255)
+    b.write_byte((v >> 16) & 255)
+    b.write_byte((v >> 24) & 255)
+}
+
+task push_u64_le(buf: ByteBuffer, v: int) -> void {
+    push_u32_le(buf, v & 4294967295)
+    push_u32_le(buf, (v >> 32) & 4294967295)
+}
+
+task put_u32_le(buf: ByteBuffer, off: int, v: int) -> void {
+    pilot mut b = buf
+    b.set_byte(off, v & 255)
+    b.set_byte(off + 1, (v >> 8) & 255)
+    b.set_byte(off + 2, (v >> 16) & 255)
+    b.set_byte(off + 3, (v >> 24) & 255)
+}
+
+task get_u16_le(buf: ByteBuffer, off: int) -> int {
+    give back buf.byte_at(off) | (buf.byte_at(off + 1) << 8)
+}
+
+task get_u32_le(buf: ByteBuffer, off: int) -> int {
+    give back buf.byte_at(off) | (buf.byte_at(off + 1) << 8) | (buf.byte_at(off + 2) << 16) | (buf.byte_at(off + 3) << 24)
+}
+
+task get_u64_le(buf: ByteBuffer, off: int) -> int {
+    give back get_u32_le(buf, off) | (get_u32_le(buf, off + 4) << 32)
+}
+
+-- Append `n` zero bytes.
+task push_zeros(buf: ByteBuffer, n: int) -> void {
+    pilot mut b = buf
+    for each i in 0..n {
+        b.write_byte(0)
+    }
+}

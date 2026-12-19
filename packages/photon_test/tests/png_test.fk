@@ -1,0 +1,335 @@
+-- Gate 0: PNG encoder -> decoder round trips are bit-identical; checksum
+-- known answers; malformed input gives typed errors and never panics.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::image::{Image, image_new, image_set_rgba, image_get, image_equal, rgba_pack, image_release}
+use self::crc::{crc32, crc32_word, adler32}
+use self::inflate::{inflate_error_text}
+use self::png::{PngResult, png_encode, png_decode, png_result_ok, png_error_text, png_read_file, png_write_file, PNG_OK, PNG_ERR_TRUNCATED, PNG_ERR_SIGNATURE, PNG_ERR_CRC, PNG_ERR_ZLIB, PNG_ERR_UNSUPPORTED, PNG_ERR_HEADER, PNG_ERR_TOO_LARGE, PNG_ERR_DATA, PNG_ERR_IO}
+
+-- IEND's CRC over the tag alone (PNG spec; docs/07 §2.1 step 6).
+fixed pilot IEND_CRC: int = 0xAE426082
+
+task gradient(w: int, h: int) -> Image {
+    pilot img = image_new(w, h)
+    for each y in 0..h {
+        for each x in 0..w {
+            image_set_rgba(img, x, y, x & 0xFF, y & 0xFF, (x * 3 + y * 5) & 0xFF, (255 - x - y) & 0xFF)
+        }
+    }
+    give back img
+}
+
+task bytes_of(text: word) -> ByteBuffer {
+    pilot mut b = ByteBuffer::new()
+    for each i in 0..text.length() { b.write_byte(text.byte_at(i)) }
+    give back b
+}
+
+task prefix(src: ByteBuffer, n: int) -> ByteBuffer {
+    pilot mut b = ByteBuffer::with_capacity(n + 1)
+    for each i in 0..n { b.write_byte(src.byte_at(i)) }
+    give back b
+}
+
+task u32be(b: ByteBuffer, at: int) -> int {
+    give back (b.byte_at(at) << 24) | (b.byte_at(at + 1) << 16) | (b.byte_at(at + 2) << 8) | b.byte_at(at + 3)
+}
+
+task put_u32be(b: ByteBuffer, at: int, v: int) -> void {
+    pilot mut o = b
+    o.set_byte(at, (v >> 24) & 0xFF)
+    o.set_byte(at + 1, (v >> 16) & 0xFF)
+    o.set_byte(at + 2, (v >> 8) & 0xFF)
+    o.set_byte(at + 3, v & 0xFF)
+}
+
+-- Recompute the CRC of the chunk whose length field is at `at`.
+task fix_crc(b: ByteBuffer, at: int) -> void {
+    pilot n = u32be(b, at)
+    put_u32be(b, at + 8 + n, crc32(b, at + 4, 4 + n))
+}
+
+-- Offset of the first chunk with this tag, or -1.
+task find_chunk(b: ByteBuffer, tag: word) -> int {
+    pilot mut p = 8
+    repeat while p + 12 <= b.length() {
+        pilot n = u32be(b, p)
+        pilot mut hit = true
+        for each i in 0..4 {
+            if b.byte_at(p + 4 + i) != tag.byte_at(i) { hit = false }
+        }
+        if hit { give back p }
+        p = p + 12 + n
+    }
+    give back -1
+}
+
+task decode_code(b: ByteBuffer) -> int {
+    pilot r = png_decode(b)
+    pilot code = r.error_code
+    image_release(r.img)
+    give back code
+}
+
+task expect_code(label: word, want: int, b: ByteBuffer) -> void {
+    test_assert_word(label, png_error_text(want), png_error_text(decode_code(b)))
+}
+
+task roundtrip(label: word, img: Image) -> void {
+    pilot mut png = png_encode(img)
+    pilot r = png_decode(png)
+    test_assert_word(label + " decodes", "ok", png_error_text(r.error_code))
+    test_assert(label + " bit-identical", image_equal(img, r.img))
+    image_release(r.img)
+    png.release()
+}
+
+task test_checksums() -> void {
+    pilot mut digits = bytes_of("123456789")
+    test_assert_int("crc32 check value", 0xCBF43926, crc32(digits, 0, digits.length()))
+    pilot mut wiki = bytes_of("Wikipedia")
+    test_assert_int("adler32 check value", 0x11E60398, adler32(wiki, 0, wiki.length()))
+    test_assert_int("crc32 of IEND tag", IEND_CRC, crc32_word("IEND"))
+    pilot mut empty = ByteBuffer::new()
+    test_assert_int("crc32 of nothing", 0, crc32(empty, 0, 0))
+    test_assert_int("adler32 of nothing", 1, adler32(empty, 0, 0))
+    digits.release()
+    wiki.release()
+    empty.release()
+}
+
+task test_encoder_layout() -> void {
+    -- 1x1: 5 filtered bytes -> a single final stored block
+    pilot one = image_new(1, 1)
+    image_set_rgba(one, 0, 0, 10, 20, 30, 40)
+    pilot mut png = png_encode(one)
+    test_assert_int("1x1 size", 8 + 25 + 12 + (2 + 5 + 5 + 4) + 12, png.length())
+    test_assert_int("signature 0", 0x89, png.byte_at(0))
+    test_assert_int("signature 7", 0x0A, png.byte_at(7))
+    test_assert_int("IHDR length", 13, u32be(png, 8))
+    test_assert_int("bit depth 8", 8, png.byte_at(24))
+    test_assert_int("color type 6", 6, png.byte_at(25))
+    test_assert_int("interlace 0", 0, png.byte_at(28))
+    pilot idat = find_chunk(png, "IDAT")
+    test_assert_int("IDAT follows IHDR", 33, idat)
+    test_assert_int("zlib CMF", 0x78, png.byte_at(idat + 8))
+    test_assert_int("zlib FLG", 0x01, png.byte_at(idat + 9))
+    test_assert_int("final stored block", 1, png.byte_at(idat + 10))
+    test_assert_int("LEN lo", 5, png.byte_at(idat + 11))
+    test_assert_int("LEN hi", 0, png.byte_at(idat + 12))
+    test_assert_int("NLEN lo", 0xFA, png.byte_at(idat + 13))
+    test_assert_int("NLEN hi", 0xFF, png.byte_at(idat + 14))
+    test_assert_int("filter byte None", 0, png.byte_at(idat + 15))
+    test_assert_int("first pixel R", 10, png.byte_at(idat + 16))
+    pilot n = png.length()
+    test_assert_int("IEND CRC bytes", IEND_CRC, u32be(png, n - 4))
+    test_assert_int("IEND length 0", 0, u32be(png, n - 12))
+    png.release()
+    image_release(one)
+    -- 256x256: 262400 filtered bytes -> 5 stored blocks (4 full + 1 final)
+    pilot g = gradient(256, 256)
+    pilot mut big = png_encode(g)
+    test_assert_int("256x256 size", 8 + 25 + 12 + (2 + 5 * 5 + 262400 + 4) + 12, big.length())
+    pilot bi = find_chunk(big, "IDAT")
+    test_assert_int("block 1 not final", 0, big.byte_at(bi + 10))
+    test_assert_int("block 1 LEN lo", 0xFF, big.byte_at(bi + 11))
+    test_assert_int("block 1 LEN hi", 0xFF, big.byte_at(bi + 12))
+    test_assert_int("block 2 not final", 0, big.byte_at(bi + 10 + 5 + 65535))
+    test_assert_int("block 5 final", 1, big.byte_at(bi + 10 + 4 * (5 + 65535)))
+    test_assert_int("256x256 IEND CRC", IEND_CRC, u32be(big, big.length() - 4))
+    big.release()
+    image_release(g)
+    -- empty image -> nothing to encode
+    pilot none = image_new(0, 0)
+    pilot mut nb = png_encode(none)
+    test_assert_int("0x0 encodes to nothing", 0, nb.length())
+    nb.release()
+}
+
+task test_roundtrips() -> void {
+    pilot g = gradient(256, 256)
+    roundtrip("256x256 gradient", g)
+    image_release(g)
+    pilot one = image_new(1, 1)
+    image_set_rgba(one, 0, 0, 255, 0, 128, 7)
+    roundtrip("1x1", one)
+    image_release(one)
+    -- 300x300 -> 360300 filtered bytes -> 6 stored blocks, rows straddle them
+    pilot g3 = gradient(300, 300)
+    roundtrip("300x300", g3)
+    image_release(g3)
+    pilot tall = gradient(1, 700)
+    roundtrip("1x700", tall)
+    image_release(tall)
+    pilot wide = gradient(5000, 2)
+    roundtrip("5000x2", wide)
+    image_release(wide)
+}
+
+task test_file_io() -> void {
+    fs::make_dir("test_out")
+    pilot g = gradient(31, 17)
+    test_assert_int("write file", PNG_OK, png_write_file("test_out/png_test_roundtrip.png", g))
+    pilot r = png_read_file("test_out/png_test_roundtrip.png")
+    test_assert_word("read file", "ok", png_error_text(r.error_code))
+    test_assert("file roundtrip identical", image_equal(g, r.img))
+    pilot missing = png_read_file("test_out/definitely_missing_file.png")
+    test_assert_int("missing file", PNG_ERR_IO, missing.error_code)
+    image_release(g)
+    image_release(r.img)
+}
+
+task test_malformed() -> void {
+    pilot g = gradient(7, 5)
+    pilot mut good = png_encode(g)
+    pilot n = good.length()
+    expect_code("baseline ok", PNG_OK, good)
+    pilot mut empty = ByteBuffer::new()
+    expect_code("0 bytes", PNG_ERR_TRUNCATED, empty)
+    pilot mut twelve = prefix(good, 12)
+    expect_code("12 bytes", PNG_ERR_TRUNCATED, twelve)
+    pilot mut sig = prefix(good, n)
+    sig.set_byte(1, 0x51)
+    expect_code("bad signature", PNG_ERR_SIGNATURE, sig)
+    pilot mut text = bytes_of("hello, this is not a png file at all")
+    expect_code("text file", PNG_ERR_SIGNATURE, text)
+    -- flipped CRC byte on IHDR
+    pilot mut crc = prefix(good, n)
+    crc.set_byte(29, crc.byte_at(29) ^ 0x01)
+    expect_code("flipped IHDR CRC", PNG_ERR_CRC, crc)
+    -- flipped payload byte inside IDAT -> CRC catches it
+    pilot idat = find_chunk(good, "IDAT")
+    pilot mut pay = prefix(good, n)
+    pay.set_byte(idat + 20, pay.byte_at(idat + 20) ^ 0x80)
+    expect_code("flipped IDAT byte", PNG_ERR_CRC, pay)
+    -- truncated inside IDAT
+    pilot mut cut = prefix(good, idat + 30)
+    expect_code("truncated IDAT", PNG_ERR_TRUNCATED, cut)
+    -- missing IEND
+    pilot mut noend = prefix(good, n - 12)
+    expect_code("missing IEND", PNG_ERR_TRUNCATED, noend)
+    -- corrupt zlib header with a valid chunk CRC
+    pilot mut zh = prefix(good, n)
+    zh.set_byte(idat + 8, 0x79)
+    fix_crc(zh, idat)
+    expect_code("bad zlib header", PNG_ERR_ZLIB, zh)
+    -- corrupt Adler-32 with a valid chunk CRC
+    pilot mut ad = prefix(good, n)
+    pilot zl = u32be(good, idat)
+    ad.set_byte(idat + 8 + zl - 1, ad.byte_at(idat + 8 + zl - 1) ^ 0xFF)
+    fix_crc(ad, idat)
+    expect_code("bad adler", PNG_ERR_ZLIB, ad)
+    pilot ra = png_decode(ad)
+    test_assert_word("adler detail", "zlib Adler-32 checksum mismatch", inflate_error_text(ra.detail))
+    image_release(ra.img)
+    -- invalid filter type 7 with valid zlib + CRC is caught after inflate
+    -- (stored block: filter byte of row 0 is at idat+15; fix Adler and CRC)
+    pilot mut ft = prefix(good, n)
+    ft.set_byte(idat + 15, 7)
+    put_u32be(ft, idat + 8 + zl - 4, adler32(ft, idat + 15, 5 * (7 * 4 + 1)))
+    fix_crc(ft, idat)
+    expect_code("bad filter type", PNG_ERR_DATA, ft)
+    -- IHDR: interlaced
+    pilot mut lace = prefix(good, n)
+    lace.set_byte(28, 1)
+    fix_crc(lace, 8)
+    expect_code("interlaced", PNG_ERR_UNSUPPORTED, lace)
+    -- IHDR: bad depth for RGBA
+    pilot mut dep = prefix(good, n)
+    dep.set_byte(24, 4)
+    fix_crc(dep, 8)
+    expect_code("rgba depth 4", PNG_ERR_UNSUPPORTED, dep)
+    -- IHDR: width 0
+    pilot mut w0 = prefix(good, n)
+    put_u32be(w0, 16, 0)
+    fix_crc(w0, 8)
+    expect_code("width 0", PNG_ERR_HEADER, w0)
+    -- IHDR: huge dimensions
+    pilot mut huge = prefix(good, n)
+    put_u32be(huge, 16, 20000)
+    fix_crc(huge, 8)
+    expect_code("width 20000", PNG_ERR_TOO_LARGE, huge)
+    pilot mut area = prefix(good, n)
+    put_u32be(area, 16, 16000)
+    put_u32be(area, 20, 16000)
+    fix_crc(area, 8)
+    expect_code("16000x16000 over byte budget", PNG_ERR_TOO_LARGE, area)
+    -- IHDR claims more rows than the data holds
+    pilot mut rows = prefix(good, n)
+    put_u32be(rows, 20, 6)
+    fix_crc(rows, 8)
+    expect_code("data shorter than IHDR", PNG_ERR_DATA, rows)
+    -- chunk length beyond the file
+    pilot mut clen = prefix(good, n)
+    put_u32be(clen, idat, 0x7FFFFF00)
+    expect_code("chunk length past end", PNG_ERR_TRUNCATED, clen)
+    pilot mut clen2 = prefix(good, n)
+    put_u32be(clen2, idat, 0xFFFFFFFF)
+    expect_code("chunk length over 2^31", PNG_ERR_DATA, clen2)
+    -- every truncation and every single-byte flip must fail cleanly
+    for each k in 0..n {
+        pilot mut t = prefix(good, k)
+        test_assert("truncated to " + word_from_int(k), decode_code(t) != PNG_OK)
+        t.release()
+        pilot mut f = prefix(good, n)
+        f.set_byte(k, f.byte_at(k) ^ 0x5A)
+        test_assert("byte flip at " + word_from_int(k), decode_code(f) != PNG_OK)
+        f.release()
+    }
+    image_release(g)
+    good.release()
+}
+
+-- Garbage inside a real compressed stream (CRC fixed so inflate sees it):
+-- any result is fine as long as nothing panics or overruns.
+task test_inflate_fuzz() -> void {
+    pilot t = fs::read_bytes_ticket("tests/fixtures/rgba8_tile_64x48_l9.png")
+    test_assert("fixture readable", fs::result_ok(t))
+    pilot mut src: ByteBuffer = fs::result_bytes(t)
+    fs::result_release(t)
+    pilot n = src.length()
+    pilot idat = find_chunk(src, "IDAT")
+    pilot zl = u32be(src, idat)
+    pilot mut fails = 0
+    for each k in 0..zl {
+        pilot mut f = prefix(src, n)
+        f.set_byte(idat + 8 + k, f.byte_at(idat + 8 + k) ^ 0x55)
+        fix_crc(f, idat)
+        if decode_code(f) != PNG_OK { fails += 1 }
+        f.release()
+    }
+    say "inflate fuzz: " + word_from_int(fails) + " of " + word_from_int(zl) + " corrupted streams rejected"
+    test_assert("most corruptions are detected", fails * 10 >= zl * 9)
+    src.release()
+}
+
+task test_timing() -> void {
+    pilot sizes_w = [256, 800]
+    pilot sizes_h = [256, 600]
+    for each i in 0..2 {
+        pilot w = sizes_w[i]
+        pilot h = sizes_h[i]
+        pilot g = gradient(w, h)
+        pilot t0 = time::monotonic_ns()
+        pilot mut png = png_encode(g)
+        pilot t1 = time::monotonic_ns()
+        pilot r = png_decode(png)
+        pilot t2 = time::monotonic_ns()
+        test_assert("timing roundtrip", image_equal(g, r.img))
+        say "timing " + word_from_int(w) + "x" + word_from_int(h) + ": encode " + word_from_int((t1 - t0) / 1000) + " us, decode " + word_from_int((t2 - t1) / 1000) + " us, " + word_from_int(png.length()) + " bytes"
+        png.release()
+        image_release(g)
+        image_release(r.img)
+    }
+}
+
+task main() {
+    test_checksums()
+    test_encoder_layout()
+    test_roundtrips()
+    test_file_io()
+    test_malformed()
+    test_inflate_fuzz()
+    test_timing()
+    say "png_test: all checks passed"
+}

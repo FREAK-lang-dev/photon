@@ -1,0 +1,134 @@
+use std::test::{test_assert, test_assert_int}
+use self::bytes::{ByteReader, reader_new, reader_range, reader_slice, reader_seek, reader_skip, reader_remaining, reader_offset, reader_len, reader_failed, read_u8, read_u16_be, read_i16_be, read_u32_be, read_i32_be, read_fixed_16_16, read_f2dot14, peek_u16_be, peek_u32_be, push_u16_le, push_u32_le, push_u64_le, put_u32_le, get_u16_le, get_u32_le, get_u64_le, BR_OK, BR_ERR_OUT_OF_BOUNDS, BR_ERR_BAD_RANGE}
+use self::bump::{FrameArena, frame_arena_new, frame_alloc, frame_alloc_zeroed, frame_reset, frame_used, frame_capacity, align_up, ARENA_ERR_BAD_ALIGN}
+
+task sample() -> ByteBuffer {
+    pilot mut b = ByteBuffer::new()
+    -- 00 01 | FF FE | 12 34 56 78 | 80 00 00 00 | 00 01 80 00 | C0 00
+    pilot bytes: List<int> = [0, 1, 255, 254, 18, 52, 86, 120, 128, 0, 0, 0, 0, 1, 128, 0, 192, 0]
+    for each v in bytes {
+        b.write_byte(v)
+    }
+    give back b
+}
+
+task big_endian() -> void {
+    pilot r = reader_new(sample())
+    test_assert_int("u16", read_u16_be(r), 1)
+    test_assert_int("i16 negative", read_i16_be(r), -2)
+    test_assert_int("u32", read_u32_be(r), 305419896)
+    test_assert_int("i32 min", read_i32_be(r), -2147483648)
+    test_assert("16.16 fixed", read_fixed_16_16(r) == 1.5)
+    test_assert("f2dot14", read_f2dot14(r) == -1.0)
+    test_assert_int("drained", reader_remaining(r), 0)
+    test_assert("no error yet", not reader_failed(r))
+    pilot r2 = reader_new(sample())
+    test_assert_int("u8", read_u8(r2), 0)
+    test_assert_int("u8 2", read_u8(r2), 1)
+    test_assert_int("peek u16", peek_u16_be(r2, 4), 4660)
+    test_assert_int("peek u32", peek_u32_be(r2, 4), 305419896)
+    test_assert_int("peek does not move", reader_offset(r2), 2)
+}
+
+task oob() -> void {
+    -- Reads past the end return 0, set the sticky error, and never panic.
+    pilot r = reader_new(sample())
+    test_assert("skip to near end", reader_skip(r, 17))
+    test_assert_int("u16 straddling end", read_u16_be(r), 0)
+    test_assert_int("error set", r.error_code, BR_ERR_OUT_OF_BOUNDS)
+    test_assert_int("sticky: later u8 is 0", read_u8(r), 0)
+    test_assert_int("sticky: error kept", r.error_code, BR_ERR_OUT_OF_BOUNDS)
+    pilot empty = reader_new(ByteBuffer::new())
+    test_assert_int("empty u32", read_u32_be(empty), 0)
+    test_assert("empty fails", reader_failed(empty))
+    pilot r3 = reader_new(sample())
+    test_assert("seek past end refused", not reader_seek(r3, 19))
+    test_assert("seek failed sticky", reader_failed(r3))
+    pilot r4 = reader_new(sample())
+    test_assert("negative skip refused", not reader_skip(r4, -1))
+    pilot r5 = reader_new(sample())
+    test_assert_int("peek oob", peek_u32_be(r5, 15), 0)
+    test_assert("peek oob fails", reader_failed(r5))
+}
+
+task slices() -> void {
+    pilot buf = sample()
+    pilot r = reader_new(buf)
+    pilot s = reader_slice(r, 4, 4)
+    test_assert_int("slice len", reader_len(s), 4)
+    test_assert_int("slice reads its window", read_u32_be(s), 305419896)
+    test_assert_int("slice cannot read past its window", read_u8(s), 0)
+    test_assert("slice failed", reader_failed(s))
+    test_assert("parent untouched", not reader_failed(r))
+    pilot bad = reader_slice(r, 10, 9)
+    test_assert_int("slice past parent", bad.error_code, BR_ERR_BAD_RANGE)
+    test_assert_int("bad slice is empty", reader_len(bad), 0)
+    pilot nested = reader_slice(reader_slice(r, 2, 10), 2, 4)
+    test_assert_int("nested slice offsets", read_u32_be(nested), 305419896)
+    pilot huge = reader_range(buf, 4, 1000000)
+    test_assert_int("range past end", huge.error_code, BR_ERR_BAD_RANGE)
+    pilot neg = reader_range(buf, -1, 2)
+    test_assert_int("negative range", neg.error_code, BR_ERR_BAD_RANGE)
+    pilot ok_range = reader_range(buf, 18, 0)
+    test_assert_int("empty range at end ok", ok_range.error_code, BR_OK)
+}
+
+task little_endian() -> void {
+    pilot b = ByteBuffer::new()
+    push_u16_le(b, 513)
+    push_u32_le(b, 305419896)
+    push_u64_le(b, 81985529216486895)
+    test_assert_int("le bytes", b.byte_at(2), 120)
+    test_assert_int("get u16 le", get_u16_le(b, 0), 513)
+    test_assert_int("get u32 le", get_u32_le(b, 2), 305419896)
+    test_assert_int("get u64 le", get_u64_le(b, 6), 81985529216486895)
+    put_u32_le(b, 2, 4294967295)
+    test_assert_int("put u32 le", get_u32_le(b, 2), 4294967295)
+}
+
+task bump_arena() -> void {
+    pilot a = frame_arena_new(0)
+    test_assert_int("align up", align_up(13, 8), 16)
+    test_assert_int("align up exact", align_up(16, 16), 16)
+    pilot o1 = frame_alloc(a, 3, 1)
+    pilot o2 = frame_alloc(a, 128, 16)
+    pilot o3 = frame_alloc(a, 4, 4)
+    test_assert_int("first at 0", o1, 0)
+    test_assert_int("aligned 16", o2, 16)
+    test_assert_int("after block", o3, 144)
+    test_assert_int("used", frame_used(a), 148)
+    test_assert("bad align", frame_alloc(a, 4, 3) == -1 and a.error_code == ARENA_ERR_BAD_ALIGN)
+    pilot cap = frame_capacity(a)
+    pilot mut b = a.buf
+    b.set_byte(o2, 77)
+    frame_reset(a)
+    test_assert_int("reset cursor", frame_used(a), 0)
+    test_assert_int("reset keeps memory", frame_capacity(a), cap)
+    pilot again = frame_alloc(a, 3, 1)
+    test_assert_int("reuses from 0", again, 0)
+    pilot z = frame_alloc_zeroed(a, 128, 16)
+    test_assert_int("zeroed realloc same spot", z, 16)
+    test_assert_int("zeroed", a.buf.byte_at(16), 0)
+    -- Steady state: same workload after reset does not grow the buffer.
+    for each frame in 0..10 {
+        frame_reset(a)
+        for each k in 0..50 {
+            frame_alloc(a, 24, 8)
+        }
+    }
+    pilot steady = frame_capacity(a)
+    frame_reset(a)
+    for each k in 0..50 {
+        frame_alloc(a, 24, 8)
+    }
+    test_assert_int("no growth in steady state", frame_capacity(a), steady)
+    test_assert_int("high water", a.high_water, 1200)
+}
+
+task main() {
+    big_endian()
+    oob()
+    slices()
+    little_endian()
+    bump_arena()
+}

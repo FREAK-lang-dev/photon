@@ -1,0 +1,134 @@
+-- photon_test::golden end to end: missing golden, update mode, pass, fail
+-- artifacts + heatmap, unreadable golden, and repo-root discovery through
+-- the committed golden/photon_test_selfcheck.png.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::image::{Image, image_new, image_set_rgba, image_get, image_clone, image_equal, rgba_pack, image_release}
+use self::png::{PngResult, png_read_file, PNG_OK}
+use self::golden::{golden_check, golden_check_full, golden_root, golden_path, golden_parent, golden_out_dir}
+
+fixed pilot TMP_GOLDEN: word = "test_out/golden_test/golden"
+fixed pilot TMP_OUT: word = "test_out/golden_test/out"
+
+task scene(w: int, h: int) -> Image {
+    pilot img = image_new(w, h)
+    for each y in 0..h {
+        for each x in 0..w {
+            image_set_rgba(img, x, y, (x * 255) / w, (y * 255) / h, 96, 255)
+        }
+    }
+    give back img
+}
+
+task forget(path: word) -> void {
+    if fs::exists(path) { fs::delete(path) }
+}
+
+task test_paths() -> void {
+    test_assert_word("parent of /a/b", "/a", golden_parent("/a/b"))
+    test_assert_word("parent of /a/b/", "/a", golden_parent("/a/b/"))
+    test_assert_word("parent of /a", "/", golden_parent("/a"))
+    test_assert_word("parent of /", "/", golden_parent("/"))
+    test_assert_word("parent of rel", "", golden_parent("rel"))
+    test_assert_word("parent of win", "C:\\x", golden_parent("C:\\x\\y"))
+}
+
+task test_temp_dir() -> void {
+    process::set_env("PHOTON_GOLDEN_DIR", TMP_GOLDEN)
+    process::set_env("PHOTON_TEST_OUT", TMP_OUT)
+    process::set_env("PHOTON_UPDATE_GOLDENS", "")
+    test_assert_word("root from env", TMP_GOLDEN, golden_root())
+    test_assert_word("out from env", TMP_OUT, golden_out_dir())
+    pilot gpath = golden_path("scene")
+    test_assert_word("golden path", TMP_GOLDEN + "/scene.png", gpath)
+    forget(gpath)
+    forget(TMP_OUT + "/scene_actual.png")
+    forget(TMP_OUT + "/scene_diff.png")
+    pilot img = scene(40, 24)
+    -- 1. missing golden -> FAIL, actual saved for promotion
+    test_assert("missing golden fails", not golden_check("scene", img, 0))
+    test_assert("missing golden saves actual", fs::exists(TMP_OUT + "/scene_actual.png"))
+    -- 2. update mode writes the golden and passes
+    process::set_env("PHOTON_UPDATE_GOLDENS", "1")
+    test_assert("update passes", golden_check("scene", img, 0))
+    process::set_env("PHOTON_UPDATE_GOLDENS", "")
+    test_assert("golden written", fs::exists(gpath))
+    pilot back = png_read_file(gpath)
+    test_assert_int("golden decodes", PNG_OK, back.error_code)
+    test_assert("golden is the image", image_equal(img, back.img))
+    image_release(back.img)
+    -- 3. same frame passes, nothing written
+    forget(TMP_OUT + "/scene_diff.png")
+    test_assert("same frame passes", golden_check("scene", img, 0))
+    test_assert("no diff on pass", not fs::exists(TMP_OUT + "/scene_diff.png"))
+    -- 4. within tolerance passes at tol 2, fails at tol 0
+    pilot near = image_clone(img)
+    image_set_rgba(near, 5, 5, ((5 * 255) / 40) + 2, (5 * 255) / 24, 96, 255)
+    test_assert("near passes at tol 2", golden_check("scene", near, 2))
+    test_assert("near fails at tol 0", not golden_check("scene", near, 0))
+    test_assert("near allowed by ratio", golden_check_full("scene", near, 0, 0.01, 0))
+    test_assert("vulkan errors fail", not golden_check_full("scene", img, 0, 0.0, 1))
+    -- 5. real mismatch -> artifacts on disk
+    forget(TMP_OUT + "/scene_actual.png")
+    forget(TMP_OUT + "/scene_diff.png")
+    pilot bad = image_clone(img)
+    for each y in 20..22 {
+        for each x in 30..34 { image_set_rgba(bad, x, y, 255, 0, 0, 255) }
+    }
+    test_assert("mismatch fails", not golden_check("scene", bad, 2))
+    pilot act = png_read_file(TMP_OUT + "/scene_actual.png")
+    test_assert_int("actual artifact decodes", PNG_OK, act.error_code)
+    test_assert("actual artifact is the frame", image_equal(bad, act.img))
+    pilot hm = png_read_file(TMP_OUT + "/scene_diff.png")
+    test_assert_int("diff artifact decodes", PNG_OK, hm.error_code)
+    test_assert_int("diff magenta in block", rgba_pack(255, 0, 255, 255), image_get(hm.img, 31, 21))
+    test_assert_int("diff black outside", rgba_pack(0, 0, 0, 255), image_get(hm.img, 0, 0))
+    image_release(act.img)
+    image_release(hm.img)
+    -- 6. size mismatch
+    pilot small = scene(39, 24)
+    test_assert("size mismatch fails", not golden_check("scene", small, 2))
+    -- 7. unreadable golden
+    pilot junk_path = TMP_GOLDEN + "/junk.png"
+    pilot mut junk = ByteBuffer::new()
+    junk.write_byte(1)
+    junk.write_byte(2)
+    pilot wt = fs::write_bytes_checked(junk_path, junk)
+    fs::result_release(wt)
+    junk.release()
+    test_assert("unreadable golden fails", not golden_check("junk", img, 0))
+    image_release(small)
+    image_release(bad)
+    image_release(near)
+    image_release(img)
+}
+
+-- Repo-root discovery: no PHOTON_GOLDEN_DIR, walk up to BIBLE.md. Honours
+-- the caller's PHOTON_UPDATE_GOLDENS so `PHOTON_UPDATE_GOLDENS=1 freak test`
+-- regenerates golden/photon_test_selfcheck.png.
+task test_repo_golden(outer_update: word) -> void {
+    process::set_env("PHOTON_GOLDEN_DIR", "")
+    process::set_env("PHOTON_TEST_OUT", "")
+    process::set_env("PHOTON_UPDATE_GOLDENS", outer_update)
+    pilot root = golden_root()
+    test_assert("root ends in /golden", root.length() > 7 and root.substring(root.length() - 7, 7) == "/golden")
+    test_assert("root sits next to BIBLE.md", fs::exists(golden_parent(root) + "/BIBLE.md"))
+    pilot img = image_new(8, 8)
+    for each y in 0..8 {
+        for each x in 0..8 {
+            pilot on = ((x + y) & 1) == 0
+            if on { image_set_rgba(img, x, y, 255, 64 + x * 16, 32 * y, 255) } else { image_set_rgba(img, x, y, 0, 0, 0, 128) }
+        }
+    }
+    test_assert("repo golden photon_test_selfcheck", golden_check("photon_test_selfcheck", img, 0))
+    image_release(img)
+}
+
+task main() {
+    pilot outer_update = process::env("PHOTON_UPDATE_GOLDENS")
+    fs::make_dir("test_out")
+    fs::make_dir("test_out/golden_test")
+    test_paths()
+    test_temp_dir()
+    test_repo_golden(outer_update)
+    say "golden_test: all checks passed"
+}

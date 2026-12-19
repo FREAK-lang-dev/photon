@@ -1,0 +1,305 @@
+-- photon_core::abi: the frozen cross-module GPU structs of
+-- docs/08_STRUCT_CONTRACTS_AND_ABI.md, encoded byte for byte.
+--
+-- FREAK 0.16.1 has no @repr(C) shapes, so each contract struct is a shape of
+-- plain fields plus an encoder that writes the exact std430 bytes (little
+-- endian, f32 rounded ties-to-even) and a decoder for tests and dumps. The
+-- *_OFF_* constants ARE the contract; abi_self_check() proves the encoders
+-- put every field at its offset and that every struct has its contract size.
+-- Change an offset here only together with docs/08 and the GLSL source.
+
+use self::f32::{f32_to_bits, f32_from_bits}
+use self::math::{Rect, Vec4, CornerRadii}
+use self::bytes::{push_u32_le, push_u64_le, get_u32_le, get_u64_le}
+use self::arena::{handle_make, handle_index, handle_gen}
+
+-- ---------------------------------------------------------------- QuadInstance (128 bytes, align 16)
+
+fixed pilot QUAD_INSTANCE_SIZE: int = 128
+fixed pilot QUAD_INSTANCE_ALIGN: int = 16
+fixed pilot QI_OFF_BOUNDS: int = 0
+fixed pilot QI_OFF_CONTENT_RECT: int = 16
+fixed pilot QI_OFF_CORNER_RADII: int = 32
+fixed pilot QI_OFF_CLIP_RECT: int = 48
+fixed pilot QI_OFF_UV_RECT: int = 64
+fixed pilot QI_OFF_COLOR_PRIMARY: int = 80
+fixed pilot QI_OFF_COLOR_SECOND: int = 84
+fixed pilot QI_OFF_BORDER_COLOR: int = 88
+fixed pilot QI_OFF_FLAGS: int = 92
+fixed pilot QI_OFF_BORDER_WIDTH: int = 96
+fixed pilot QI_OFF_BLUR_RADIUS: int = 100
+fixed pilot QI_OFF_CLIP_RADIUS: int = 104
+fixed pilot QI_OFF_GRAD_ANGLE: int = 108
+fixed pilot QI_OFF_EXTRA: int = 112
+
+-- flags = kind[0..3] | grad[4..5] | tex_slot[8..15] (docs/08 §2.1).
+fixed pilot QI_KIND_MASK: int = 15
+fixed pilot QI_GRAD_SHIFT: int = 4
+fixed pilot QI_GRAD_MASK: int = 3
+fixed pilot QI_TEX_SHIFT: int = 8
+fixed pilot QI_TEX_MASK: int = 255
+
+-- All rects and radii are PHYSICAL pixels here (docs/08 §2.1): the scene
+-- pass converts from dp before building a QuadInstance.
+shape QuadInstance {
+    bounds: Rect
+    content_rect: Rect
+    corner_radii: CornerRadii
+    clip_rect: Rect
+    uv_rect: Vec4
+    color_primary: int
+    color_second: int
+    border_color: int
+    flags: int
+    border_width: num
+    blur_radius: num
+    clip_radius: num
+    grad_angle: num
+    extra: Vec4
+}
+
+task quad_flags(kind: int, grad: int, tex_slot: int) -> int {
+    give back (kind & QI_KIND_MASK) | ((grad & QI_GRAD_MASK) << QI_GRAD_SHIFT) | ((tex_slot & QI_TEX_MASK) << QI_TEX_SHIFT)
+}
+
+task quad_flags_kind(flags: int) -> int {
+    give back flags & QI_KIND_MASK
+}
+
+task quad_flags_grad(flags: int) -> int {
+    give back (flags >> QI_GRAD_SHIFT) & QI_GRAD_MASK
+}
+
+task quad_flags_tex_slot(flags: int) -> int {
+    give back (flags >> QI_TEX_SHIFT) & QI_TEX_MASK
+}
+
+task push_f32(buf: ByteBuffer, v: num) -> void {
+    push_u32_le(buf, f32_to_bits(v))
+}
+
+task get_f32(buf: ByteBuffer, off: int) -> num {
+    give back f32_from_bits(get_u32_le(buf, off))
+}
+
+task push_vec4_parts(buf: ByteBuffer, x: num, y: num, z: num, w: num) -> void {
+    push_f32(buf, x)
+    push_f32(buf, y)
+    push_f32(buf, z)
+    push_f32(buf, w)
+}
+
+-- Append exactly QUAD_INSTANCE_SIZE bytes. Callers keep the buffer 16-byte
+-- aligned by only ever appending whole instances.
+task quad_encode(q: QuadInstance, buf: ByteBuffer) -> void {
+    push_vec4_parts(buf, q.bounds.x, q.bounds.y, q.bounds.w, q.bounds.h)
+    push_vec4_parts(buf, q.content_rect.x, q.content_rect.y, q.content_rect.w, q.content_rect.h)
+    push_vec4_parts(buf, q.corner_radii.tl, q.corner_radii.tr, q.corner_radii.br, q.corner_radii.bl)
+    push_vec4_parts(buf, q.clip_rect.x, q.clip_rect.y, q.clip_rect.w, q.clip_rect.h)
+    push_vec4_parts(buf, q.uv_rect.x, q.uv_rect.y, q.uv_rect.z, q.uv_rect.w)
+    push_u32_le(buf, q.color_primary & 4294967295)
+    push_u32_le(buf, q.color_second & 4294967295)
+    push_u32_le(buf, q.border_color & 4294967295)
+    push_u32_le(buf, q.flags & 4294967295)
+    push_f32(buf, q.border_width)
+    push_f32(buf, q.blur_radius)
+    push_f32(buf, q.clip_radius)
+    push_f32(buf, q.grad_angle)
+    push_vec4_parts(buf, q.extra.x, q.extra.y, q.extra.z, q.extra.w)
+}
+
+task get_rect(buf: ByteBuffer, off: int) -> Rect {
+    give back Rect { x: get_f32(buf, off), y: get_f32(buf, off + 4), w: get_f32(buf, off + 8), h: get_f32(buf, off + 12) }
+}
+
+task get_vec4(buf: ByteBuffer, off: int) -> Vec4 {
+    give back Vec4 { x: get_f32(buf, off), y: get_f32(buf, off + 4), z: get_f32(buf, off + 8), w: get_f32(buf, off + 12) }
+}
+
+-- Read the instance whose first byte is at `base` (field values come back
+-- f32-rounded, i.e. exactly what the shader sees).
+task quad_decode(buf: ByteBuffer, base: int) -> QuadInstance {
+    pilot cr = get_vec4(buf, base + QI_OFF_CORNER_RADII)
+    give back QuadInstance {
+        bounds: get_rect(buf, base + QI_OFF_BOUNDS),
+        content_rect: get_rect(buf, base + QI_OFF_CONTENT_RECT),
+        corner_radii: CornerRadii { tl: cr.x, tr: cr.y, br: cr.z, bl: cr.w },
+        clip_rect: get_rect(buf, base + QI_OFF_CLIP_RECT),
+        uv_rect: get_vec4(buf, base + QI_OFF_UV_RECT),
+        color_primary: get_u32_le(buf, base + QI_OFF_COLOR_PRIMARY),
+        color_second: get_u32_le(buf, base + QI_OFF_COLOR_SECOND),
+        border_color: get_u32_le(buf, base + QI_OFF_BORDER_COLOR),
+        flags: get_u32_le(buf, base + QI_OFF_FLAGS),
+        border_width: get_f32(buf, base + QI_OFF_BORDER_WIDTH),
+        blur_radius: get_f32(buf, base + QI_OFF_BLUR_RADIUS),
+        clip_radius: get_f32(buf, base + QI_OFF_CLIP_RADIUS),
+        grad_angle: get_f32(buf, base + QI_OFF_GRAD_ANGLE),
+        extra: get_vec4(buf, base + QI_OFF_EXTRA)
+    }
+}
+
+-- One line per instance for agent debugging (AGENTS.md §3.3 scene.dump_quads()).
+task quad_dump_line(q: QuadInstance) -> word {
+    pilot b = q.bounds
+    pilot c = q.clip_rect
+    pilot r = q.corner_radii
+    give back "quad bounds=(" + b.x.to_word() + "," + b.y.to_word() + "," + b.w.to_word() + "," + b.h.to_word() + ") clip=(" + c.x.to_word() + "," + c.y.to_word() + "," + c.w.to_word() + "," + c.h.to_word() + ") radii=(" + r.tl.to_word() + "," + r.tr.to_word() + "," + r.br.to_word() + "," + r.bl.to_word() + ") color=" + q.color_primary.to_word() + " flags=" + q.flags.to_word()
+}
+
+-- ---------------------------------------------------------------- push constants (16 bytes each)
+
+fixed pilot PUSH_CONSTANTS_SIZE: int = 16
+fixed pilot SDF_PC_OFF_VIEWPORT_W: int = 0
+fixed pilot SDF_PC_OFF_VIEWPORT_H: int = 4
+fixed pilot SDF_PC_OFF_TIME_SEC: int = 8
+fixed pilot KAWASE_PC_OFF_INV_TEX_W: int = 0
+fixed pilot KAWASE_PC_OFF_INV_TEX_H: int = 4
+fixed pilot KAWASE_PC_OFF_OFFSET: int = 8
+
+task sdf_push_constants_encode(viewport_w_px: num, viewport_h_px: num, time_sec: num, buf: ByteBuffer) -> void {
+    push_f32(buf, viewport_w_px)
+    push_f32(buf, viewport_h_px)
+    push_f32(buf, time_sec)
+    push_f32(buf, 0.0)
+}
+
+task kawase_push_constants_encode(src_w_px: int, src_h_px: int, offset: num, buf: ByteBuffer) -> void {
+    pilot mut iw = 0.0
+    pilot mut ih = 0.0
+    if src_w_px > 0 { iw = 1.0 / src_w_px.to_num() }
+    if src_h_px > 0 { ih = 1.0 / src_h_px.to_num() }
+    push_f32(buf, iw)
+    push_f32(buf, ih)
+    push_f32(buf, offset)
+    push_f32(buf, 0.0)
+}
+
+-- ---------------------------------------------------------------- handles, colours (8 and 4 bytes)
+
+fixed pilot HANDLE_SIZE: int = 8
+fixed pilot HANDLE_OFF_INDEX: int = 0
+fixed pilot HANDLE_OFF_GEN: int = 4
+fixed pilot COLOR_U32_SIZE: int = 4
+
+task handle_encode(h: int, buf: ByteBuffer) -> void {
+    push_u64_le(buf, h)
+}
+
+task handle_decode(buf: ByteBuffer, off: int) -> int {
+    give back get_u64_le(buf, off)
+}
+
+-- ---------------------------------------------------------------- self check
+
+pilot mut abi_failures: int = 0
+pilot mut abi_report: word = ""
+
+-- The failure list of the last abi_self_check (empty when it passed).
+task abi_self_check_report() -> word {
+    give back abi_report
+}
+
+task abi_expect(label: word, actual: int, want: int) -> void {
+    if actual != want {
+        abi_failures += 1
+        abi_report = abi_report + label + ": got " + actual.to_word() + ", contract says " + want.to_word() + "\n"
+    }
+}
+
+-- f32 sentinel per field: distinct integers are exact in binary32, so a
+-- misplaced field shows up as the wrong number at a contract offset.
+task abi_probe_quad() -> QuadInstance {
+    give back QuadInstance {
+        bounds: Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 },
+        content_rect: Rect { x: 5.0, y: 6.0, w: 7.0, h: 8.0 },
+        corner_radii: CornerRadii { tl: 9.0, tr: 10.0, br: 11.0, bl: 12.0 },
+        clip_rect: Rect { x: 13.0, y: 14.0, w: 15.0, h: 16.0 },
+        uv_rect: Vec4 { x: 17.0, y: 18.0, z: 19.0, w: 20.0 },
+        color_primary: 286331153,
+        color_second: 572662306,
+        border_color: 858993459,
+        flags: quad_flags(5, 2, 200),
+        border_width: 21.0,
+        blur_radius: 22.0,
+        clip_radius: 23.0,
+        grad_angle: 24.0,
+        extra: Vec4 { x: 25.0, y: 26.0, z: 27.0, w: 28.0 }
+    }
+}
+
+task abi_f32_at(buf: ByteBuffer, off: int) -> int {
+    give back get_f32(buf, off).to_int()
+}
+
+-- Runs every size/offset assertion of docs/08; returns the failure count and
+-- leaves a readable list in abi_report.
+task abi_self_check() -> int {
+    abi_failures = 0
+    abi_report = ""
+    pilot buf = ByteBuffer::new()
+    quad_encode(abi_probe_quad(), buf)
+    abi_expect("size_of QuadInstance", buf.length(), QUAD_INSTANCE_SIZE)
+    abi_expect("align_of QuadInstance divides size", QUAD_INSTANCE_SIZE % QUAD_INSTANCE_ALIGN, 0)
+    abi_expect("offset_of bounds", QI_OFF_BOUNDS, 0)
+    abi_expect("offset_of content_rect", QI_OFF_CONTENT_RECT, 16)
+    abi_expect("offset_of corner_radii", QI_OFF_CORNER_RADII, 32)
+    abi_expect("offset_of clip_rect", QI_OFF_CLIP_RECT, 48)
+    abi_expect("offset_of uv_rect", QI_OFF_UV_RECT, 64)
+    abi_expect("offset_of color_primary", QI_OFF_COLOR_PRIMARY, 80)
+    abi_expect("offset_of color_second", QI_OFF_COLOR_SECOND, 84)
+    abi_expect("offset_of border_color", QI_OFF_BORDER_COLOR, 88)
+    abi_expect("offset_of flags", QI_OFF_FLAGS, 92)
+    abi_expect("offset_of border_width", QI_OFF_BORDER_WIDTH, 96)
+    abi_expect("offset_of blur_radius", QI_OFF_BLUR_RADIUS, 100)
+    abi_expect("offset_of clip_radius", QI_OFF_CLIP_RADIUS, 104)
+    abi_expect("offset_of grad_angle", QI_OFF_GRAD_ANGLE, 108)
+    abi_expect("offset_of extra", QI_OFF_EXTRA, 112)
+    -- The encoder really writes each field at its offset.
+    abi_expect("bytes bounds.x", abi_f32_at(buf, QI_OFF_BOUNDS), 1)
+    abi_expect("bytes bounds.h", abi_f32_at(buf, QI_OFF_BOUNDS + 12), 4)
+    abi_expect("bytes content_rect.x", abi_f32_at(buf, QI_OFF_CONTENT_RECT), 5)
+    abi_expect("bytes corner_radii.tl", abi_f32_at(buf, QI_OFF_CORNER_RADII), 9)
+    abi_expect("bytes corner_radii.bl", abi_f32_at(buf, QI_OFF_CORNER_RADII + 12), 12)
+    abi_expect("bytes clip_rect.x", abi_f32_at(buf, QI_OFF_CLIP_RECT), 13)
+    abi_expect("bytes uv_rect.u0", abi_f32_at(buf, QI_OFF_UV_RECT), 17)
+    abi_expect("bytes uv_rect.v1", abi_f32_at(buf, QI_OFF_UV_RECT + 12), 20)
+    abi_expect("bytes color_primary", get_u32_le(buf, QI_OFF_COLOR_PRIMARY), 286331153)
+    abi_expect("bytes color_second", get_u32_le(buf, QI_OFF_COLOR_SECOND), 572662306)
+    abi_expect("bytes border_color", get_u32_le(buf, QI_OFF_BORDER_COLOR), 858993459)
+    abi_expect("bytes flags", get_u32_le(buf, QI_OFF_FLAGS), 51237)
+    abi_expect("bytes border_width", abi_f32_at(buf, QI_OFF_BORDER_WIDTH), 21)
+    abi_expect("bytes blur_radius", abi_f32_at(buf, QI_OFF_BLUR_RADIUS), 22)
+    abi_expect("bytes clip_radius", abi_f32_at(buf, QI_OFF_CLIP_RADIUS), 23)
+    abi_expect("bytes grad_angle", abi_f32_at(buf, QI_OFF_GRAD_ANGLE), 24)
+    abi_expect("bytes extra.x", abi_f32_at(buf, QI_OFF_EXTRA), 25)
+    abi_expect("bytes extra.w", abi_f32_at(buf, QI_OFF_EXTRA + 12), 28)
+    -- Push constants.
+    pilot pc = ByteBuffer::new()
+    sdf_push_constants_encode(1920.0, 1080.0, 2.5, pc)
+    abi_expect("size_of SdfPushConstants", pc.length(), PUSH_CONSTANTS_SIZE)
+    abi_expect("SdfPushConstants.viewport_w_px", abi_f32_at(pc, SDF_PC_OFF_VIEWPORT_W), 1920)
+    abi_expect("SdfPushConstants.viewport_h_px", abi_f32_at(pc, SDF_PC_OFF_VIEWPORT_H), 1080)
+    abi_expect("SdfPushConstants.time_sec bits", get_u32_le(pc, SDF_PC_OFF_TIME_SEC), f32_to_bits(2.5))
+    abi_expect("SdfPushConstants._pad", get_u32_le(pc, 12), 0)
+    pilot kc = ByteBuffer::new()
+    kawase_push_constants_encode(800, 400, 1.5, kc)
+    abi_expect("size_of KawasePushConstants", kc.length(), PUSH_CONSTANTS_SIZE)
+    abi_expect("KawasePushConstants.inv_tex_w bits", get_u32_le(kc, KAWASE_PC_OFF_INV_TEX_W), f32_to_bits(0.00125))
+    abi_expect("KawasePushConstants.inv_tex_h bits", get_u32_le(kc, KAWASE_PC_OFF_INV_TEX_H), f32_to_bits(0.0025))
+    abi_expect("KawasePushConstants.offset bits", get_u32_le(kc, KAWASE_PC_OFF_OFFSET), f32_to_bits(1.5))
+    -- Handle: index at 0, gen at 4.
+    pilot hb = ByteBuffer::new()
+    handle_encode(handle_make(305419896, 2596069104), hb)
+    abi_expect("size_of Handle", hb.length(), HANDLE_SIZE)
+    abi_expect("Handle.index", get_u32_le(hb, HANDLE_OFF_INDEX), 305419896)
+    abi_expect("Handle.gen", get_u32_le(hb, HANDLE_OFF_GEN), 2596069104)
+    abi_expect("Handle roundtrip index", handle_index(handle_decode(hb, 0)), 305419896)
+    abi_expect("Handle roundtrip gen", handle_gen(handle_decode(hb, 0)), 2596069104)
+    -- ColorU32: bytes R, G, B, A in memory (GLSL unpackUnorm4x8 order).
+    pilot cb = ByteBuffer::new()
+    push_u32_le(cb, 67305985)
+    abi_expect("size_of ColorU32", cb.length(), COLOR_U32_SIZE)
+    abi_expect("ColorU32 byte 0 is R", cb.byte_at(0), 1)
+    abi_expect("ColorU32 byte 3 is A", cb.byte_at(3), 4)
+    give back abi_failures
+}

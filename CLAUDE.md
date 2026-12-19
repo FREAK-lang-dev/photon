@@ -11,6 +11,11 @@ We are building **Photon**, a 100% pure-FREAK, Flutter-class GPU UI framework:
 * **GPUI Rendering:** Instanced 128-byte `QuadInstance` SDF Uber-Shader + Dual-Kawase Backdrop Blur + Pure-FREAK TTF Parser & Analytic Coverage Glyph Rasterizer.
 * **Reactive State:** Fine-grained `Signal<T>` (no virtual DOM diffing).
 
+## Working in this repo today
+* The code targets the **FREAK 0.16.1** release. Read `docs/09_FREAK_016_DIALECT.md` before writing FREAK here: it maps the spec's Rust-style contracts (generics, `u32`/`f32`, `@repr(C)`) onto what that compiler accepts.
+* Every package is a Hangar lib under `packages/`; run `tools/test_all.sh` (LLVM) and `tools/test_all.sh --c` (C backend). CI runs both.
+* Golden PNGs live in `golden/`; failing golden checks write `test_out/<name>_{actual,diff}.png` plus a JSON report on stdout. `PHOTON_UPDATE_GOLDENS=1` is the only way to rewrite a golden.
+
 ## Fast Spec Lookup Table
 | Working on... | Read First | Key Invariants |
 |---|---|---|

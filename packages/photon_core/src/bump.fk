@@ -1,0 +1,86 @@
+-- photon_core::bump: FrameArena, the per-frame linear bump allocator (BIBLE §5.2).
+--
+-- Allocation hands out byte offsets into one ByteBuffer. reset() moves the
+-- cursor back to 0 in O(1); the buffer keeps its length, so a steady-state
+-- frame loop never grows or frees memory. Offsets from before a reset are
+-- dead: the next frame overwrites them.
+
+use self::bytes::{push_zeros}
+
+fixed pilot ARENA_ERR_NONE: int = 0
+fixed pilot ARENA_ERR_BAD_ALIGN: int = 1
+fixed pilot ARENA_ERR_BAD_SIZE: int = 2
+
+shape FrameArena {
+    buf: ByteBuffer
+    cursor: int
+    high_water: int
+    resets: int
+    error_code: int
+}
+
+task frame_arena_new(initial_bytes: int) -> FrameArena {
+    pilot b = ByteBuffer::with_capacity(initial_bytes)
+    if initial_bytes > 0 { push_zeros(b, initial_bytes) }
+    give back FrameArena { buf: b, cursor: 0, high_water: 0, resets: 0, error_code: ARENA_ERR_NONE }
+}
+
+task is_pow2(v: int) -> bool {
+    give back v > 0 and (v & (v - 1)) == 0
+}
+
+-- Round `v` up to a multiple of power-of-two `align`.
+task align_up(v: int, align: int) -> int {
+    give back (v + align - 1) & (0 - align)
+}
+
+-- Reserve `size` bytes aligned to `align` (a power of two). Returns the
+-- offset, or -1 (and error_code) for a bad request. Contents are whatever
+-- the previous frame left there; use frame_alloc_zeroed when that matters.
+task frame_alloc(a: FrameArena, size: int, align: int) -> int {
+    if not is_pow2(align) {
+        a.error_code = ARENA_ERR_BAD_ALIGN
+        give back -1
+    }
+    if size < 0 {
+        a.error_code = ARENA_ERR_BAD_SIZE
+        give back -1
+    }
+    pilot off = align_up(a.cursor, align)
+    pilot end = off + size
+    pilot have = a.buf.length()
+    if end > have {
+        -- Grow geometrically so steady-state frames stop growing quickly.
+        pilot mut want = have * 2
+        if want < end { want = end }
+        if want < 256 { want = 256 }
+        push_zeros(a.buf, want - have)
+    }
+    a.cursor = end
+    if end > a.high_water { a.high_water = end }
+    give back off
+}
+
+task frame_alloc_zeroed(a: FrameArena, size: int, align: int) -> int {
+    pilot off = frame_alloc(a, size, align)
+    if off < 0 { give back off }
+    pilot mut b = a.buf
+    for each i in 0..size {
+        b.set_byte(off + i, 0)
+    }
+    give back off
+}
+
+-- O(1): forget every allocation of this frame.
+task frame_reset(a: FrameArena) -> void {
+    a.cursor = 0
+    a.resets += 1
+}
+
+task frame_used(a: FrameArena) -> int {
+    give back a.cursor
+}
+
+task frame_capacity(a: FrameArena) -> int {
+    give back a.buf.length()
+}

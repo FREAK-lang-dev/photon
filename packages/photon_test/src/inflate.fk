@@ -1,0 +1,481 @@
+-- photon_test::inflate: zlib (RFC 1950) + DEFLATE (RFC 1951) decompression in
+-- pure FREAK: stored, fixed-Huffman and dynamic-Huffman blocks.
+--
+-- Decoding is table driven: each Huffman table gets a 2^INFLATE_FAST_BITS
+-- entry lookup indexed by the next (LSB-first) input bits; codes longer than
+-- that fall back to the canonical bit-by-bit walk from Mark Adler's puff.c.
+--
+-- Never panics on malformed input: the first failure sets a sticky
+-- `error_code` on the Inflater (INFLATE_ERR_*) and decoding stops. The module
+-- keeps its Huffman tables in module globals (0.16.1 shapes cannot hold
+-- lists), so it is not re-entrant across threads.
+use self::crc::{adler32}
+
+fixed pilot INFLATE_OK: int = 0
+fixed pilot INFLATE_ERR_TRUNCATED: int = 1
+fixed pilot INFLATE_ERR_BLOCK_TYPE: int = 2
+fixed pilot INFLATE_ERR_STORED_LEN: int = 3
+fixed pilot INFLATE_ERR_BAD_CODE: int = 4
+fixed pilot INFLATE_ERR_BAD_TABLE: int = 5
+fixed pilot INFLATE_ERR_DISTANCE: int = 6
+fixed pilot INFLATE_ERR_TOO_BIG: int = 7
+fixed pilot INFLATE_ERR_ZLIB_HEADER: int = 8
+fixed pilot INFLATE_ERR_ADLER: int = 9
+fixed pilot INFLATE_ERR_DICT: int = 10
+
+-- Longest DEFLATE code (RFC 1951 §3.2.2). Never changes.
+fixed pilot INFLATE_MAX_BITS: int = 15
+-- Lookup width. 9 covers every fixed literal code and nearly every dynamic
+-- one; raising it trades table-build time for fewer slow-path decodes.
+fixed pilot INFLATE_FAST_BITS: int = 9
+fixed pilot INFLATE_FAST_SIZE: int = 512
+-- Symbol-array stride per table: the litlen alphabet has 288 entries.
+fixed pilot INFLATE_SYM_STRIDE: int = 288
+-- Table slots. 3 and 4 hold the fixed-Huffman codes, built once.
+fixed pilot HT_LITLEN: int = 0
+fixed pilot HT_DIST: int = 1
+fixed pilot HT_CODELEN: int = 2
+fixed pilot HT_FIXED_LITLEN: int = 3
+fixed pilot HT_FIXED_DIST: int = 4
+fixed pilot HT_SLOTS: int = 5
+
+shape Inflater {
+    src: ByteBuffer
+    pos: int
+    end: int
+    bitbuf: int
+    bitcnt: int
+    out: ByteBuffer
+    limit: int
+    error_code: int
+}
+
+-- count[len] per table, symbols sorted by code, fast lookup, scratch lengths.
+pilot mut hf_count: List<int> = []
+pilot mut hf_sym: List<int> = []
+pilot mut hf_fast: List<int> = []
+pilot mut hf_lens: List<int> = []
+pilot mut hf_next: List<int> = []
+-- RFC 1951 §3.2.5 length/distance bases and extra-bit counts.
+pilot mut lz_lbase: List<int> = []
+pilot mut lz_lext: List<int> = []
+pilot mut lz_dbase: List<int> = []
+pilot mut lz_dext: List<int> = []
+-- Order in which code-length code lengths arrive (RFC 1951 §3.2.7).
+pilot mut lz_clorder: List<int> = []
+pilot mut lz_fixed_ready: int = 0
+
+task inflate_error_text(code: int) -> word {
+    if code == INFLATE_OK { give back "ok" }
+    if code == INFLATE_ERR_TRUNCATED { give back "compressed data ended early" }
+    if code == INFLATE_ERR_BLOCK_TYPE { give back "invalid DEFLATE block type" }
+    if code == INFLATE_ERR_STORED_LEN { give back "stored block length check failed" }
+    if code == INFLATE_ERR_BAD_CODE { give back "invalid Huffman code in stream" }
+    if code == INFLATE_ERR_BAD_TABLE { give back "invalid dynamic Huffman table" }
+    if code == INFLATE_ERR_DISTANCE { give back "back-reference distance reaches before the start" }
+    if code == INFLATE_ERR_TOO_BIG { give back "decompressed data exceeds the byte budget" }
+    if code == INFLATE_ERR_ZLIB_HEADER { give back "bad zlib header" }
+    if code == INFLATE_ERR_ADLER { give back "zlib Adler-32 checksum mismatch" }
+    if code == INFLATE_ERR_DICT { give back "zlib preset dictionaries are not supported" }
+    give back "unknown inflate error"
+}
+
+task inflate_push_csv(dst: word, text: word) -> void {
+    pilot mut acc = 0
+    pilot mut any = false
+    for each i in 0..text.length() {
+        pilot ch = text.byte_at(i)
+        if ch == 44 {
+            inflate_push_named(dst, acc)
+            acc = 0
+            any = false
+        } else if ch >= 48 and ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+            any = true
+        }
+    }
+    if any { inflate_push_named(dst, acc) }
+}
+
+task inflate_push_named(dst: word, v: int) -> void {
+    if dst == "lbase" { lz_lbase.push(v) }
+    else if dst == "lext" { lz_lext.push(v) }
+    else if dst == "dbase" { lz_dbase.push(v) }
+    else if dst == "dext" { lz_dext.push(v) }
+    else { lz_clorder.push(v) }
+}
+
+task inflate_init_tables() -> void {
+    if hf_count.length() > 0 { give back }
+    repeat HT_SLOTS * 16 times { hf_count.push(0) }
+    repeat HT_SLOTS * INFLATE_SYM_STRIDE times { hf_sym.push(0) }
+    repeat HT_SLOTS * INFLATE_FAST_SIZE times { hf_fast.push(0) }
+    repeat 320 times { hf_lens.push(0) }
+    repeat 16 times { hf_next.push(0) }
+    inflate_push_csv("lbase", "3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258")
+    inflate_push_csv("lext", "0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0")
+    inflate_push_csv("dbase", "1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577")
+    inflate_push_csv("dext", "0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13")
+    inflate_push_csv("clorder", "16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15")
+}
+
+-- Build table slot t from code lengths hf_lens[from .. from+n).
+-- Returns false for an over-subscribed (impossible) code. Incomplete codes
+-- are allowed (a single distance code is legal); unused bit patterns decode
+-- as INFLATE_ERR_BAD_CODE.
+task inflate_build(t: int, from: int, n: int) -> bool {
+    pilot cbase = t * 16
+    pilot sbase = t * INFLATE_SYM_STRIDE
+    pilot fbase = t * INFLATE_FAST_SIZE
+    for each len in 0..16 { hf_count[cbase + len] = 0 }
+    for each sym in 0..n { hf_count[cbase + hf_lens[from + sym]] += 1 }
+    -- over-subscription check (puff.c construct()).
+    pilot mut left = 1
+    for each len in 1..16 {
+        left = left << 1
+        left -= hf_count[cbase + len]
+        if left < 0 { give back false }
+    }
+    -- offsets of each length's run in the sorted symbol array
+    hf_next[1] = 0
+    for each len in 1..15 { hf_next[len + 1] = hf_next[len] + hf_count[cbase + len] }
+    for each sym in 0..n {
+        pilot len = hf_lens[from + sym]
+        if len != 0 {
+            hf_sym[sbase + hf_next[len]] = sym
+            hf_next[len] += 1
+        }
+    }
+    -- fast table: canonical code per symbol, bit-reversed for LSB-first input
+    for each i in 0..INFLATE_FAST_SIZE { hf_fast[fbase + i] = 0 }
+    pilot mut code = 0
+    pilot mut k = 0
+    for each len in 1..16 {
+        pilot cnt = hf_count[cbase + len]
+        for each j in 0..cnt {
+            if len <= INFLATE_FAST_BITS {
+                pilot sym = hf_sym[sbase + k]
+                pilot mut rev = 0
+                pilot mut c = code
+                repeat len times {
+                    rev = (rev << 1) | (c & 1)
+                    c = c >> 1
+                }
+                pilot entry = (sym << 4) | len
+                pilot step = 1 << len
+                pilot mut idx = rev
+                repeat while idx < INFLATE_FAST_SIZE {
+                    hf_fast[fbase + idx] = entry
+                    idx += step
+                }
+            }
+            code += 1
+            k += 1
+        }
+        code = code << 1
+    }
+    give back true
+}
+
+task inflate_fail(s: Inflater, code: int) -> void {
+    if s.error_code == INFLATE_OK { s.error_code = code }
+}
+
+-- Top up the bit buffer with whole input bytes (never past `end`).
+task inflate_fill(s: Inflater) -> void {
+    pilot src = s.src
+    repeat while s.bitcnt <= 24 and s.pos < s.end {
+        s.bitbuf = s.bitbuf | (src.byte_at(s.pos) << s.bitcnt)
+        s.pos += 1
+        s.bitcnt += 8
+    }
+}
+
+-- Next `need` bits, LSB first (need <= 16). Sets TRUNCATED when out of input.
+task inflate_bits(s: Inflater, need: int) -> int {
+    if need == 0 { give back 0 }
+    if s.bitcnt < need { inflate_fill(s) }
+    if s.bitcnt < need {
+        inflate_fail(s, INFLATE_ERR_TRUNCATED)
+        give back 0
+    }
+    pilot v = s.bitbuf & ((1 << need) - 1)
+    s.bitbuf = s.bitbuf >> need
+    s.bitcnt -= need
+    give back v
+}
+
+-- Decode one symbol with table t; -1 on error (error_code set).
+task inflate_decode(s: Inflater, t: int) -> int {
+    if s.bitcnt < INFLATE_MAX_BITS { inflate_fill(s) }
+    pilot entry = hf_fast[t * INFLATE_FAST_SIZE + (s.bitbuf & (INFLATE_FAST_SIZE - 1))]
+    if entry != 0 {
+        pilot len = entry & 15
+        if len <= s.bitcnt {
+            s.bitbuf = s.bitbuf >> len
+            s.bitcnt -= len
+            give back entry >> 4
+        }
+    }
+    -- slow path: canonical walk, one bit at a time (puff.c decode()).
+    pilot cbase = t * 16
+    pilot sbase = t * INFLATE_SYM_STRIDE
+    pilot mut code = 0
+    pilot mut first = 0
+    pilot mut index = 0
+    for each len in 1..16 {
+        if len > s.bitcnt {
+            inflate_fail(s, INFLATE_ERR_TRUNCATED)
+            give back -1
+        }
+        code = code | ((s.bitbuf >> (len - 1)) & 1)
+        pilot cnt = hf_count[cbase + len]
+        if code - cnt < first {
+            s.bitbuf = s.bitbuf >> len
+            s.bitcnt -= len
+            give back hf_sym[sbase + index + code - first]
+        }
+        index += cnt
+        first += cnt
+        first = first << 1
+        code = code << 1
+    }
+    inflate_fail(s, INFLATE_ERR_BAD_CODE)
+    give back -1
+}
+
+task inflate_stored(s: Inflater) -> void {
+    -- skip to the next byte boundary
+    pilot drop = s.bitcnt & 7
+    s.bitbuf = s.bitbuf >> drop
+    s.bitcnt -= drop
+    pilot len = inflate_bits(s, 16)
+    pilot nlen = inflate_bits(s, 16)
+    if s.error_code != INFLATE_OK { give back }
+    if (len ^ 0xFFFF) != nlen {
+        inflate_fail(s, INFLATE_ERR_STORED_LEN)
+        give back
+    }
+    pilot mut out = s.out
+    if out.length() + len > s.limit {
+        inflate_fail(s, INFLATE_ERR_TOO_BIG)
+        give back
+    }
+    pilot mut k = 0
+    -- whole bytes still sitting in the bit buffer come first
+    repeat while k < len and s.bitcnt >= 8 {
+        out.write_byte(s.bitbuf & 0xFF)
+        s.bitbuf = s.bitbuf >> 8
+        s.bitcnt -= 8
+        k += 1
+    }
+    pilot rest = len - k
+    if s.pos + rest > s.end {
+        inflate_fail(s, INFLATE_ERR_TRUNCATED)
+        give back
+    }
+    pilot src = s.src
+    pilot mut p = s.pos
+    pilot stop = p + rest
+    repeat while p < stop {
+        out.write_byte(src.byte_at(p))
+        p += 1
+    }
+    s.pos = stop
+}
+
+-- Literal/length + distance symbol loop for one Huffman block.
+task inflate_codes(s: Inflater, lt: int, dt: int) -> void {
+    pilot mut out = s.out
+    repeat while s.error_code == INFLATE_OK {
+        pilot sym = inflate_decode(s, lt)
+        if sym < 0 { give back }
+        if sym < 256 {
+            if out.length() >= s.limit {
+                inflate_fail(s, INFLATE_ERR_TOO_BIG)
+                give back
+            }
+            out.write_byte(sym)
+        } else if sym == 256 {
+            give back
+        } else {
+            pilot li = sym - 257
+            if li >= 29 {
+                inflate_fail(s, INFLATE_ERR_BAD_CODE)
+                give back
+            }
+            pilot length = lz_lbase[li] + inflate_bits(s, lz_lext[li])
+            pilot ds = inflate_decode(s, dt)
+            if ds < 0 { give back }
+            if ds >= 30 {
+                inflate_fail(s, INFLATE_ERR_BAD_CODE)
+                give back
+            }
+            pilot dist = lz_dbase[ds] + inflate_bits(s, lz_dext[ds])
+            if s.error_code != INFLATE_OK { give back }
+            pilot have = out.length()
+            if dist > have {
+                inflate_fail(s, INFLATE_ERR_DISTANCE)
+                give back
+            }
+            if have + length > s.limit {
+                inflate_fail(s, INFLATE_ERR_TOO_BIG)
+                give back
+            }
+            pilot mut from = have - dist
+            pilot stop = from + length
+            repeat while from < stop {
+                out.write_byte(out.byte_at(from))
+                from += 1
+            }
+        }
+    }
+}
+
+task inflate_fixed(s: Inflater) -> void {
+    if lz_fixed_ready == 0 {
+        for each i in 0..288 {
+            if i < 144 { hf_lens[i] = 8 }
+            else if i < 256 { hf_lens[i] = 9 }
+            else if i < 280 { hf_lens[i] = 7 }
+            else { hf_lens[i] = 8 }
+        }
+        inflate_build(HT_FIXED_LITLEN, 0, 288)
+        for each i in 0..30 { hf_lens[i] = 5 }
+        inflate_build(HT_FIXED_DIST, 0, 30)
+        lz_fixed_ready = 1
+    }
+    inflate_codes(s, HT_FIXED_LITLEN, HT_FIXED_DIST)
+}
+
+task inflate_dynamic(s: Inflater) -> void {
+    pilot nlen = inflate_bits(s, 5) + 257
+    pilot ndist = inflate_bits(s, 5) + 1
+    pilot ncode = inflate_bits(s, 4) + 4
+    if s.error_code != INFLATE_OK { give back }
+    if nlen > 286 or ndist > 30 {
+        inflate_fail(s, INFLATE_ERR_BAD_TABLE)
+        give back
+    }
+    for each i in 0..19 { hf_lens[i] = 0 }
+    for each i in 0..ncode { hf_lens[lz_clorder[i]] = inflate_bits(s, 3) }
+    if s.error_code != INFLATE_OK { give back }
+    if not inflate_build(HT_CODELEN, 0, 19) {
+        inflate_fail(s, INFLATE_ERR_BAD_TABLE)
+        give back
+    }
+    -- literal/length + distance code lengths, run-length coded
+    pilot total = nlen + ndist
+    pilot mut have = 0
+    repeat while have < total {
+        pilot sym = inflate_decode(s, HT_CODELEN)
+        if sym < 0 { give back }
+        if sym < 16 {
+            hf_lens[have] = sym
+            have += 1
+        } else {
+            pilot mut rep = 0
+            pilot mut val = 0
+            if sym == 16 {
+                if have == 0 {
+                    inflate_fail(s, INFLATE_ERR_BAD_TABLE)
+                    give back
+                }
+                val = hf_lens[have - 1]
+                rep = 3 + inflate_bits(s, 2)
+            } else if sym == 17 {
+                rep = 3 + inflate_bits(s, 3)
+            } else {
+                rep = 11 + inflate_bits(s, 7)
+            }
+            if s.error_code != INFLATE_OK { give back }
+            if have + rep > total {
+                inflate_fail(s, INFLATE_ERR_BAD_TABLE)
+                give back
+            }
+            repeat rep times {
+                hf_lens[have] = val
+                have += 1
+            }
+        }
+    }
+    if hf_lens[256] == 0 {
+        inflate_fail(s, INFLATE_ERR_BAD_TABLE)
+        give back
+    }
+    -- the distance lengths follow the litlen ones in hf_lens; build both
+    if not inflate_build(HT_LITLEN, 0, nlen) {
+        inflate_fail(s, INFLATE_ERR_BAD_TABLE)
+        give back
+    }
+    if not inflate_build(HT_DIST, nlen, ndist) {
+        inflate_fail(s, INFLATE_ERR_BAD_TABLE)
+        give back
+    }
+    inflate_codes(s, HT_LITLEN, HT_DIST)
+}
+
+-- Raw DEFLATE over src[from .. from+count). Output is capped at `limit`
+-- bytes (INFLATE_ERR_TOO_BIG beyond it); `size_hint` pre-sizes the buffer.
+-- The caller owns `.out` and checks `.error_code`.
+task inflate_raw(src: ByteBuffer, from: int, count: int, limit: int, size_hint: int) -> Inflater {
+    inflate_init_tables()
+    pilot mut cap = size_hint
+    if cap < 64 { cap = 64 }
+    if cap > limit + 1 { cap = limit + 1 }
+    pilot out = ByteBuffer::with_capacity(cap)
+    pilot s = Inflater { src: src, pos: from, end: from + count, bitbuf: 0, bitcnt: 0, out: out, limit: limit, error_code: INFLATE_OK }
+    if from < 0 or count < 0 or from + count > src.length() {
+        inflate_fail(s, INFLATE_ERR_TRUNCATED)
+        give back s
+    }
+    pilot mut last = 0
+    repeat while last == 0 and s.error_code == INFLATE_OK {
+        last = inflate_bits(s, 1)
+        pilot kind = inflate_bits(s, 2)
+        if s.error_code == INFLATE_OK {
+            if kind == 0 { inflate_stored(s) }
+            else if kind == 1 { inflate_fixed(s) }
+            else if kind == 2 { inflate_dynamic(s) }
+            else { inflate_fail(s, INFLATE_ERR_BLOCK_TYPE) }
+        }
+    }
+    give back s
+}
+
+-- Byte offset just past the DEFLATE data consumed so far (whole bytes still
+-- buffered in bitbuf have not been consumed).
+task inflate_consumed_end(s: Inflater) -> int {
+    give back s.pos - (s.bitcnt >> 3)
+}
+
+-- zlib-wrapped DEFLATE (what PNG IDAT data holds): checks the CMF/FLG header
+-- and the trailing big-endian Adler-32.
+task inflate_zlib(src: ByteBuffer, from: int, count: int, limit: int, size_hint: int) -> Inflater {
+    if count < 6 or from < 0 or from + count > src.length() {
+        pilot s = Inflater { src: src, pos: 0, end: 0, bitbuf: 0, bitcnt: 0, out: ByteBuffer::new(), limit: limit, error_code: INFLATE_ERR_TRUNCATED }
+        give back s
+    }
+    pilot cmf = src.byte_at(from)
+    pilot flg = src.byte_at(from + 1)
+    pilot mut why = INFLATE_OK
+    if (cmf & 15) != 8 or (cmf >> 4) > 7 { why = INFLATE_ERR_ZLIB_HEADER }
+    else if ((cmf << 8) | flg) % 31 != 0 { why = INFLATE_ERR_ZLIB_HEADER }
+    else if (flg & 32) != 0 { why = INFLATE_ERR_DICT }
+    if why != INFLATE_OK {
+        pilot s = Inflater { src: src, pos: 0, end: 0, bitbuf: 0, bitcnt: 0, out: ByteBuffer::new(), limit: limit, error_code: why }
+        give back s
+    }
+    pilot s = inflate_raw(src, from + 2, count - 2, limit, size_hint)
+    if s.error_code == INFLATE_OK {
+        pilot at = inflate_consumed_end(s)
+        if at + 4 > from + count {
+            inflate_fail(s, INFLATE_ERR_TRUNCATED)
+        } else {
+            pilot want = (src.byte_at(at) << 24) | (src.byte_at(at + 1) << 16) | (src.byte_at(at + 2) << 8) | src.byte_at(at + 3)
+            pilot o = s.out
+            if adler32(o, 0, o.length()) != want { inflate_fail(s, INFLATE_ERR_ADLER) }
+        }
+    }
+    give back s
+}

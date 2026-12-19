@@ -1,0 +1,99 @@
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use self::color::{Color, rgba8, c32_r, c32_g, c32_b, c32_a, color, color_to_u32, color_from_u32, color_premul_u32, color_unpremul_u32, color_premul, color_unpremul, color_lerp, color_lerp_premul, color_lerp_u32, color_over_premul_u32, color_parse_hex, color_hex_text, color_from_hex_rgba, color_to_hex_rgba, mul_div255, COLOR_INVALID, COLOR_WHITE, COLOR_BLACK}
+
+task near(a: num, b: num) -> bool {
+    pilot d = a - b
+    give back d < 0.000001 and d > -0.000001
+}
+
+task packing() -> void {
+    pilot c = rgba8(1, 2, 3, 4)
+    test_assert_int("packed layout R low byte", c, 67305985)
+    test_assert_int("r", c32_r(c), 1)
+    test_assert_int("g", c32_g(c), 2)
+    test_assert_int("b", c32_b(c), 3)
+    test_assert_int("a", c32_a(c), 4)
+    test_assert_int("white", rgba8(255, 255, 255, 255), COLOR_WHITE)
+    test_assert_int("black", rgba8(0, 0, 0, 255), COLOR_BLACK)
+    test_assert_int("css hex in", color_from_hex_rgba(305419896), rgba8(18, 52, 86, 120))
+    test_assert_int("css hex out", color_to_hex_rgba(rgba8(18, 52, 86, 120)), 305419896)
+    pilot f = color_from_u32(rgba8(255, 0, 51, 255))
+    test_assert("u32 to unit", f.r == 1.0 and f.g == 0.0 and near(f.b, 0.2) and f.a == 1.0)
+    test_assert_int("unit to u32", color_to_u32(color(1.0, 0.5, 0.0, 1.0)), rgba8(255, 128, 0, 255))
+    test_assert_int("unit clamps", color_to_u32(color(2.0, -1.0, 0.0, 1.0)), rgba8(255, 0, 0, 255))
+}
+
+task premultiply() -> void {
+    -- Exact divide by 255 for every product.
+    pilot mut bad = 0
+    for each x in 0..256 {
+        for each y in 0..256 {
+            pilot want = (x * y * 2 + 255) / 510
+            if mul_div255(x, y) != want { bad += 1 }
+        }
+    }
+    test_assert_int("mul_div255 exact", bad, 0)
+    test_assert_int("premul half", color_premul_u32(rgba8(255, 128, 0, 128)), rgba8(128, 64, 0, 128))
+    test_assert_int("premul opaque identity", color_premul_u32(rgba8(10, 20, 30, 255)), rgba8(10, 20, 30, 255))
+    test_assert_int("premul transparent", color_premul_u32(rgba8(200, 100, 50, 0)), 0)
+    -- Roundtrip: opaque colours survive exactly; for every alpha, premultiply
+    -- is stable through an unpremultiply (premul(unpremul(premul(c))) == premul(c)),
+    -- and unpremul(premul(c)) is within the 8-bit quantisation step 255/a.
+    pilot mut unstable = 0
+    pilot mut too_far = 0
+    pilot mut a = 1
+    repeat while a < 256 {
+        pilot mut v = 0
+        repeat while v < 256 {
+            pilot c = rgba8(v, 255 - v, (v * 7) & 255, a)
+            pilot p = color_premul_u32(c)
+            if color_premul_u32(color_unpremul_u32(p)) != p { unstable += 1 }
+            pilot back = color_unpremul_u32(p)
+            pilot step = 255 / a + 1
+            pilot d = c32_r(back) - c32_r(c)
+            if d > step or (0 - d) > step { too_far += 1 }
+            v += 5
+        }
+        a += 1
+    }
+    test_assert_int("premul stable through unpremul", unstable, 0)
+    test_assert_int("unpremul within quantisation", too_far, 0)
+    pilot fc = color_unpremul(color_premul(color(0.2, 0.4, 0.6, 0.5)))
+    test_assert("float premul roundtrip", near(fc.r, 0.2) and near(fc.g, 0.4) and near(fc.b, 0.6) and near(fc.a, 0.5))
+    pilot z = color_unpremul(color(0.3, 0.3, 0.3, 0.0))
+    test_assert("float unpremul zero alpha", z.r == 0.0 and z.a == 0.0)
+}
+
+task lerps() -> void {
+    pilot red = color(1.0, 0.0, 0.0, 1.0)
+    pilot clear = color(0.0, 0.0, 1.0, 0.0)
+    pilot mid = color_lerp(red, clear, 0.5)
+    test_assert("straight lerp darkens", near(mid.r, 0.5) and near(mid.b, 0.5))
+    pilot pm = color_lerp_premul(red, clear, 0.5)
+    test_assert("premul lerp keeps hue", near(pm.r, 1.0) and near(pm.b, 0.0) and near(pm.a, 0.5))
+    test_assert_int("u32 lerp ends", color_lerp_u32(rgba8(0, 0, 0, 255), rgba8(255, 255, 255, 255), 1.0), COLOR_WHITE)
+    test_assert_int("over opaque src", color_over_premul_u32(rgba8(9, 8, 7, 255), rgba8(1, 2, 3, 255)), rgba8(9, 8, 7, 255))
+    test_assert_int("over transparent src", color_over_premul_u32(0, rgba8(1, 2, 3, 255)), rgba8(1, 2, 3, 255))
+    test_assert_int("over half", color_over_premul_u32(rgba8(128, 0, 0, 128), rgba8(0, 0, 255, 255)), rgba8(128, 0, 127, 255))
+}
+
+task hex() -> void {
+    test_assert_int("#rrggbb", color_parse_hex("#7C3AED"), rgba8(124, 58, 237, 255))
+    test_assert_int("#rrggbbaa", color_parse_hex("#7c3aed80"), rgba8(124, 58, 237, 128))
+    test_assert_int("#rgb", color_parse_hex("#f0a"), rgba8(255, 0, 170, 255))
+    test_assert_int("#rgba", color_parse_hex("#f0a8"), rgba8(255, 0, 170, 136))
+    test_assert_int("0x", color_parse_hex("0x11223344"), rgba8(17, 34, 51, 68))
+    test_assert_int("bare", color_parse_hex(" 112233 "), rgba8(17, 34, 51, 255))
+    test_assert_int("bad digit", color_parse_hex("#12345g"), COLOR_INVALID)
+    test_assert_int("bad length", color_parse_hex("#12345"), COLOR_INVALID)
+    test_assert_int("empty", color_parse_hex(""), COLOR_INVALID)
+    test_assert_word("hex text", color_hex_text(rgba8(124, 58, 237, 128)), "#7c3aed80")
+    test_assert_int("hex text roundtrip", color_parse_hex(color_hex_text(rgba8(1, 254, 16, 9))), rgba8(1, 254, 16, 9))
+}
+
+task main() {
+    packing()
+    premultiply()
+    lerps()
+    hex()
+}

@@ -1,0 +1,118 @@
+-- photon_test::image: a CPU-side RGBA8 image used by the PNG codec and the
+-- golden pixel-diff engine.
+--
+-- Layout invariant: `px` holds w*h pixels, rows top to bottom, tightly packed
+-- (stride = w * 4 bytes), each pixel R, G, B, A in that byte order. Alpha is
+-- straight (not premultiplied) because that is what PNG stores.
+--
+-- Packed colors use the ColorU32 convention of docs/08 / docs/09 §2:
+-- bits 0..7 R, 8..15 G, 16..23 B, 24..31 A. Same bytes as the pixel memory on
+-- a little-endian machine.
+
+-- Bytes per RGBA8 pixel. Changes only if the image format changes.
+fixed pilot IMAGE_BPP: int = 4
+
+shape Image {
+    w: int
+    h: int
+    px: ByteBuffer
+}
+
+-- Pack four 0..255 channels into a ColorU32 int.
+task rgba_pack(r: int, g: int, b: int, a: int) -> int {
+    give back (r & 0xFF) | ((g & 0xFF) << 8) | ((b & 0xFF) << 16) | ((a & 0xFF) << 24)
+}
+
+task rgba_r(c: int) -> int { give back c & 0xFF }
+task rgba_g(c: int) -> int { give back (c >> 8) & 0xFF }
+task rgba_b(c: int) -> int { give back (c >> 16) & 0xFF }
+task rgba_a(c: int) -> int { give back (c >> 24) & 0xFF }
+
+-- A w x h image cleared to transparent black. Negative sizes clamp to 0.
+task image_new(w: int, h: int) -> Image {
+    pilot mut ww = w
+    pilot mut hh = h
+    if ww < 0 { ww = 0 }
+    if hh < 0 { hh = 0 }
+    pilot n = ww * hh * IMAGE_BPP
+    pilot mut px = ByteBuffer::with_capacity(n + 1)
+    repeat n times { px.write_byte(0) }
+    give back Image { w: ww, h: hh, px: px }
+}
+
+-- Wrap an existing RGBA8 buffer (must hold exactly w*h*4 bytes; not copied).
+task image_from_rgba(w: int, h: int, px: ByteBuffer) -> Image {
+    give back Image { w: w, h: h, px: px }
+}
+
+task image_in_bounds(img: Image, x: int, y: int) -> bool {
+    give back x >= 0 and y >= 0 and x < img.w and y < img.h
+}
+
+-- Packed ColorU32 at (x, y); 0 when outside the image.
+task image_get(img: Image, x: int, y: int) -> int {
+    if not image_in_bounds(img, x, y) { give back 0 }
+    pilot px = img.px
+    pilot i = (y * img.w + x) * IMAGE_BPP
+    give back px.byte_at(i) | (px.byte_at(i + 1) << 8) | (px.byte_at(i + 2) << 16) | (px.byte_at(i + 3) << 24)
+}
+
+-- Store a packed ColorU32 at (x, y); ignored when outside the image.
+task image_set(img: Image, x: int, y: int, c: int) -> void {
+    if not image_in_bounds(img, x, y) { give back }
+    pilot mut px = img.px
+    pilot i = (y * img.w + x) * IMAGE_BPP
+    px.set_byte(i, c & 0xFF)
+    px.set_byte(i + 1, (c >> 8) & 0xFF)
+    px.set_byte(i + 2, (c >> 16) & 0xFF)
+    px.set_byte(i + 3, (c >> 24) & 0xFF)
+}
+
+task image_set_rgba(img: Image, x: int, y: int, r: int, g: int, b: int, a: int) -> void {
+    image_set(img, x, y, rgba_pack(r, g, b, a))
+}
+
+-- Fill every pixel with one packed ColorU32.
+task image_fill(img: Image, c: int) -> void {
+    pilot mut px = img.px
+    pilot r = c & 0xFF
+    pilot g = (c >> 8) & 0xFF
+    pilot b = (c >> 16) & 0xFF
+    pilot a = (c >> 24) & 0xFF
+    pilot n = img.w * img.h
+    pilot mut i = 0
+    repeat n times {
+        px.set_byte(i, r)
+        px.set_byte(i + 1, g)
+        px.set_byte(i + 2, b)
+        px.set_byte(i + 3, a)
+        i += IMAGE_BPP
+    }
+}
+
+-- Deep copy (fresh pixel buffer).
+task image_clone(img: Image) -> Image {
+    pilot src = img.px
+    pilot n = img.w * img.h * IMAGE_BPP
+    pilot mut px = ByteBuffer::with_capacity(n + 1)
+    for each i in 0..n { px.write_byte(src.byte_at(i)) }
+    give back Image { w: img.w, h: img.h, px: px }
+}
+
+-- True when both images have the same size and identical bytes.
+task image_equal(a: Image, b: Image) -> bool {
+    if a.w != b.w or a.h != b.h { give back false }
+    pilot pa = a.px
+    pilot pb = b.px
+    pilot n = a.w * a.h * IMAGE_BPP
+    if pa.length() < n or pb.length() < n { give back false }
+    for each i in 0..n {
+        if pa.byte_at(i) != pb.byte_at(i) { give back false }
+    }
+    give back true
+}
+
+task image_release(img: Image) -> void {
+    pilot mut px = img.px
+    px.release()
+}

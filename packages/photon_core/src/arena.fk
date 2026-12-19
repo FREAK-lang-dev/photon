@@ -1,0 +1,158 @@
+-- photon_core::arena: generational slot allocator (SlotMap, BIBLE §5.1).
+--
+-- A handle is one int: index in bits 0..31, generation in bits 32..63, the
+-- same bytes as docs/08 §1.1 `Handle { index: u32, gen: u32 }` on a
+-- little-endian machine. Generation 0 never names a live slot, so handle 0
+-- is the universal null.
+--
+-- FREAK 0.16.1 has no generics, so a SlotMap only owns the bookkeeping
+-- (generations + free list). The arena module stores the payload in
+-- struct-of-arrays columns indexed by handle_index(id); see
+-- docs/09_FREAK_016_DIALECT.md §3.
+--
+-- Slot record, 8 bytes per slot in `meta`:
+--   bytes 0..3  generation (u32, >= 1 once the slot has existed)
+--   bytes 4..7  state: SLOT_LIVE, or next free slot + 1 (0 = end of list)
+
+use self::bytes::{get_u32_le, put_u32_le, push_u32_le}
+
+fixed pilot HANDLE_NULL: int = 0
+fixed pilot SLOT_LIVE: int = 4294967295     -- 0xFFFFFFFF in the state word
+fixed pilot SLOT_GEN_MAX: int = 4294967295  -- a slot whose generation would pass this retires
+fixed pilot SLOT_RECORD_BYTES: int = 8
+
+shape SlotMap {
+    meta: ByteBuffer
+    slots: int
+    live: int
+    free_head: int
+    retired: int
+}
+
+task handle_make(index: int, gen: int) -> int {
+    give back (index & 4294967295) | ((gen & 4294967295) << 32)
+}
+
+task handle_index(h: int) -> int {
+    give back h & 4294967295
+}
+
+-- `>>` is arithmetic, so mask after shifting (generations >= 2^31 set the sign bit).
+task handle_gen(h: int) -> int {
+    give back (h >> 32) & 4294967295
+}
+
+task handle_is_null(h: int) -> bool {
+    give back handle_gen(h) == 0
+}
+
+task handle_text(h: int) -> word {
+    give back "#" + handle_index(h).to_word() + "v" + handle_gen(h).to_word()
+}
+
+task slot_map_new() -> SlotMap {
+    give back SlotMap { meta: ByteBuffer::new(), slots: 0, live: 0, free_head: -1, retired: 0 }
+}
+
+task slot_map_with_capacity(cap: int) -> SlotMap {
+    give back SlotMap { meta: ByteBuffer::with_capacity(cap * SLOT_RECORD_BYTES), slots: 0, live: 0, free_head: -1, retired: 0 }
+}
+
+task slot_gen_at(m: SlotMap, i: int) -> int {
+    give back get_u32_le(m.meta, i * SLOT_RECORD_BYTES)
+}
+
+task slot_state_at(m: SlotMap, i: int) -> int {
+    give back get_u32_le(m.meta, i * SLOT_RECORD_BYTES + 4)
+}
+
+-- Allocate a slot; returns its handle. Freed slots are reused LIFO with a
+-- bumped generation, so stale handles to the old occupant stay invalid (ABA safe).
+task slot_insert(m: SlotMap) -> int {
+    if m.free_head >= 0 {
+        pilot i = m.free_head
+        pilot next = slot_state_at(m, i)
+        m.free_head = next - 1
+        put_u32_le(m.meta, i * SLOT_RECORD_BYTES + 4, SLOT_LIVE)
+        m.live += 1
+        give back handle_make(i, slot_gen_at(m, i))
+    }
+    pilot i = m.slots
+    push_u32_le(m.meta, 1)
+    push_u32_le(m.meta, SLOT_LIVE)
+    m.slots += 1
+    m.live += 1
+    give back handle_make(i, 1)
+}
+
+task slot_contains(m: SlotMap, h: int) -> bool {
+    pilot g = handle_gen(h)
+    if g == 0 { give back false }
+    pilot i = handle_index(h)
+    if i >= m.slots { give back false }
+    give back slot_state_at(m, i) == SLOT_LIVE and slot_gen_at(m, i) == g
+}
+
+-- Column index for a live handle, or -1 for null/stale/foreign handles.
+task slot_index_checked(m: SlotMap, h: int) -> int {
+    if slot_contains(m, h) { give back handle_index(h) }
+    give back -1
+}
+
+-- Free a slot. False for a stale or null handle (double remove is safe).
+task slot_remove(m: SlotMap, h: int) -> bool {
+    if not slot_contains(m, h) { give back false }
+    pilot i = handle_index(h)
+    pilot g = slot_gen_at(m, i)
+    m.live -= 1
+    if g >= SLOT_GEN_MAX {
+        -- Generation space exhausted: retire the slot forever rather than wrap
+        -- to a generation an ancient handle might still carry.
+        put_u32_le(m.meta, i * SLOT_RECORD_BYTES + 4, 0)
+        m.retired += 1
+        give back true
+    }
+    put_u32_le(m.meta, i * SLOT_RECORD_BYTES, g + 1)
+    put_u32_le(m.meta, i * SLOT_RECORD_BYTES + 4, m.free_head + 1)
+    m.free_head = i
+    give back true
+}
+
+task slot_live_count(m: SlotMap) -> int {
+    give back m.live
+}
+
+-- Slots ever created (live + free + retired): the length columns must cover.
+task slot_capacity(m: SlotMap) -> int {
+    give back m.slots
+}
+
+-- Deterministic iteration in slot order (AGENTS.md §5: never hash order):
+--   for each i in 0..slot_capacity(m) { if slot_live_at(m, i) { pilot id = slot_handle_at(m, i) ... } }
+task slot_live_at(m: SlotMap, i: int) -> bool {
+    if i < 0 or i >= m.slots { give back false }
+    give back slot_state_at(m, i) == SLOT_LIVE
+}
+
+task slot_handle_at(m: SlotMap, i: int) -> int {
+    if not slot_live_at(m, i) { give back HANDLE_NULL }
+    give back handle_make(i, slot_gen_at(m, i))
+}
+
+-- Free every live slot (generations bump, so every old handle goes stale).
+task slot_clear(m: SlotMap) -> void {
+    for each i in 0..m.slots {
+        if slot_live_at(m, i) {
+            slot_remove(m, handle_make(i, slot_gen_at(m, i)))
+        }
+    }
+}
+
+-- Test hook: force a slot's generation (used to prove retirement at the
+-- generation ceiling without four billion removes).
+task slot_debug_set_gen(m: SlotMap, h: int, g: int) -> int {
+    pilot i = handle_index(h)
+    if not slot_contains(m, h) { give back HANDLE_NULL }
+    put_u32_le(m.meta, i * SLOT_RECORD_BYTES, g)
+    give back handle_make(i, g)
+}
