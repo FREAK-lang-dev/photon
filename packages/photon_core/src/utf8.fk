@@ -440,9 +440,13 @@ task grapheme_next(s: word, i: int) -> int {
 -- start (exact; editing calls this per keystroke on one line, which is cheap).
 task grapheme_prev(s: word, i: int) -> int {
     if i <= 0 { give back 0 }
+    -- Clamp so an offset past the end still terminates (grapheme_next stops
+    -- at the length).
+    pilot mut target = i
+    if target > s.length() { target = s.length() }
     pilot mut at = 0
     pilot mut last = 0
-    repeat while at < i {
+    repeat while at < target {
         last = at
         at = grapheme_next(s, at)
     }

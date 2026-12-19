@@ -127,6 +127,9 @@ task graphemes() -> void {
     }
     test_assert_int("prev/next agree", mismatched, 0)
     test_assert_int("prev at 0", grapheme_prev(mixed, 0), 0)
+    -- Past-the-end offsets clamp to the length instead of looping forever.
+    test_assert_int("prev past end", grapheme_prev("a", 2), 0)
+    test_assert_int("prev far past end", grapheme_prev("ab", 99), 1)
 }
 
 task main() {
