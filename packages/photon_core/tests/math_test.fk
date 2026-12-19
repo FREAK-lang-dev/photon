@@ -66,6 +66,16 @@ task rect_suite() -> void {
     test_assert("intersect commutes", rect_eq(rect_intersect(a, b), rect_intersect(b, a)))
     test_assert("union commutes", rect_eq(rect_union(a, b), rect_union(b, a)))
     test_assert("intersect contained", same_rect(rect_intersect(a, rect(2.0, 3.0, 4.0, 5.0)), 2.0, 3.0, 4.0, 5.0))
+    -- An empty or NaN-sized operand gives a zero-size result in either order.
+    pilot zr = 0.0
+    pilot qnan = zr / zr
+    pilot bad = rect(2.0, 2.0, qnan, 3.0)
+    pilot ib = rect_intersect(a, bad)
+    test_assert("intersect nan operand zero w", ib.w == 0.0 and ib.h == 0.0)
+    pilot ib2 = rect_intersect(bad, a)
+    test_assert("intersect nan operand zero w reversed", ib2.w == 0.0 and ib2.h == 0.0)
+    pilot ie = rect_intersect(rect(1.0, 1.0, 0.0, 50.0), a)
+    test_assert("intersect empty operand", ie.w == 0.0 and ie.h == 0.0)
     test_assert("contains inside", rect_contains(a, point(0.0, 0.0)))
     test_assert("contains right edge excluded", not rect_contains(a, point(10.0, 5.0)))
     test_assert("contains bottom edge excluded", not rect_contains(a, point(5.0, 10.0)))
@@ -82,6 +92,15 @@ task rect_suite() -> void {
     test_assert_int("px out y", px.y, 0)
     test_assert_int("px out w", px.w, 16)
     test_assert_int("px out h", px.h, 16)
+    -- Empty rects stay empty after outward rounding.
+    pilot pe = rect_to_px_out(rect(0.5, 0.25, 0.0, 10.0), 1.5)
+    test_assert_int("px out empty w", pe.w, 0)
+    test_assert_int("px out empty h", pe.h, 0)
+    test_assert_int("px out empty x", pe.x, 0)
+    pilot pn = rect_to_px_out(rect(3.2, 4.0, nan, 2.0), 2.0)
+    test_assert_int("px out nan w", pn.w, 0)
+    test_assert_int("px out nan h", pn.h, 0)
+    test_assert_int("px out nan x", pn.x, 6)
 }
 
 task misc_suite() -> void {

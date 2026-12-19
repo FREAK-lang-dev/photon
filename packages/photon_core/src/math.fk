@@ -246,8 +246,12 @@ task rect_intersects(a: Rect, b: Rect) -> bool {
 }
 
 -- Overlap of a and b. No overlap gives a zero-size rect at the clamped
--- corner (w = h = 0), never negative sizes.
+-- corner (w = h = 0), never negative sizes. An empty operand (including
+-- NaN sizes) always gives a zero-size result.
 task rect_intersect(a: Rect, b: Rect) -> Rect {
+    if rect_is_empty(a) or rect_is_empty(b) {
+        give back Rect { x: fmax(a.x, b.x), y: fmax(a.y, b.y), w: 0.0, h: 0.0 }
+    }
     pilot l = fmax(a.x, b.x)
     pilot t = fmax(a.y, b.y)
     pilot r = fmin(rect_right(a), rect_right(b))
@@ -286,7 +290,13 @@ task rect_deflate(r: Rect, e: EdgeInsets) -> Rect {
 }
 
 -- Scale a dp rect to px and round outwards so it covers every touched pixel.
+-- An empty rect stays empty (w = h = 0 at its scaled corner).
 task rect_to_px_out(r: Rect, scale: num) -> RectU32 {
+    if rect_is_empty(r) {
+        pilot ex = fmax(0.0, fsane(math::floor(r.x * scale))).to_int()
+        pilot ey = fmax(0.0, fsane(math::floor(r.y * scale))).to_int()
+        give back RectU32 { x: ex, y: ey, w: 0, h: 0 }
+    }
     pilot l = math::floor(r.x * scale)
     pilot t = math::floor(r.y * scale)
     pilot rr = math::ceil(rect_right(r) * scale)
