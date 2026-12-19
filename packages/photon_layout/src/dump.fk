@@ -10,7 +10,8 @@
 --   Box / Box(name)          Stack / Stack(name)
 --   Flex([name, ]Row|Column[, gap=G])
 --   Wrap([name, ]Row|Column[, spacing=S][, run=R])
---   TextLeaf("text")         (over 24 bytes: first 21 + "...")
+--   TextLeaf("text")         (over 24 bytes: first 21 + "..."; newline,
+--                            tab, quote and backslash escaped C-style)
 --   ScrollViewport([name, ]V|H|Both, off=Y | off=X | off=(X, Y))
 
 use photon_core::{handle_index, handle_gen, slot_contains}
@@ -20,12 +21,32 @@ use self::tree::{LayoutTree, IDX_MASK, KIND_BOX, KIND_FLEX, KIND_STACK, KIND_WRA
 fixed pilot DUMP_TEXT_MAX: int = 24
 fixed pilot DUMP_TEXT_KEEP: int = 21
 
+-- Escape newline, tab, quote and backslash so a dump line stays one line.
+task dump_escape(s: word) -> word {
+    pilot mut out = ""
+    pilot mut start = 0
+    pilot n = s.length()
+    for each i in 0..n {
+        pilot b = s.byte_at(i)
+        pilot mut rep = ""
+        if b == 10 { rep = "\\n" }
+        if b == 9 { rep = "\\t" }
+        if b == 34 { rep = "\\\"" }
+        if b == 92 { rep = "\\\\" }
+        if rep.length() > 0 {
+            out = out + s.substring(start, i - start) + rep
+            start = i + 1
+        }
+    }
+    give back out + s.substring(start, n - start)
+}
+
 task dump_text_label(s: word) -> word {
-    if s.length() <= DUMP_TEXT_MAX { give back "\"" + s + "\"" }
+    if s.length() <= DUMP_TEXT_MAX { give back "\"" + dump_escape(s) + "\"" }
     -- cut on a UTF-8 boundary
     pilot mut k = DUMP_TEXT_KEEP
     repeat while k > 0 and (s.byte_at(k) & 192) == 128 { k -= 1 }
-    give back "\"" + s.substring(0, k) + "...\""
+    give back "\"" + dump_escape(s.substring(0, k)) + "...\""
 }
 
 task dump_dir(dir: int) -> word {
