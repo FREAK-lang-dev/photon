@@ -1,0 +1,121 @@
+-- BoxConstraints algebra (docs/04 §3) and the dump number format.
+use std::test::{test_assert, test_assert_int, test_assert_word}
+use photon_core::{BoxConstraints, Size, f_infinity, insets, size}
+use self::constraints::{bc, bc_tight, bc_tight_size, bc_loose, bc_loose_size, bc_tight_for, bc_unbounded, bc_is_tight, bc_has_bounded_width, bc_has_bounded_height, bc_eq, bc_deflate, bc_loosen, bc_enforce, bc_constrain, bc_constrain_w, bc_constrain_h, bc_biggest, bc_biggest_finite, bc_smallest, bc_sanitize, bc_is_normalized, bc_text}
+use self::fmt::{fmt_1dp, fmt_compact}
+
+task feq(name: word, expected: num, actual: num) -> void {
+    if expected != actual { say name + ": expected " + fmt_1dp(expected) + " got " + fmt_1dp(actual) }
+    test_assert(name, expected == actual)
+}
+
+task construct() -> void {
+    pilot inf = f_infinity()
+    pilot t = bc_tight(30.0, 40.0)
+    test_assert_word("tight", "(30..30, 40..40)", bc_text(t))
+    test_assert("tight is tight", bc_is_tight(t))
+    test_assert_word("tight size", "(5..5, 6..6)", bc_text(bc_tight_size(size(5.0, 6.0))))
+    pilot l = bc_loose(30.0, 40.0)
+    test_assert_word("loose", "(0..30, 0..40)", bc_text(l))
+    test_assert("loose is not tight", not bc_is_tight(l))
+    test_assert_word("loose size", "(0..5, 0..6)", bc_text(bc_loose_size(size(5.0, 6.0))))
+    test_assert_word("tight_for width only", "(10..10, 0..inf)", bc_text(bc_tight_for(true, 10.0, false, 0.0)))
+    test_assert_word("tight_for height only", "(0..inf, 7..7)", bc_text(bc_tight_for(false, 0.0, true, 7.0)))
+    test_assert_word("tight_for both", "(1..1, 2..2)", bc_text(bc_tight_for(true, 1.0, true, 2.0)))
+    pilot u = bc_unbounded()
+    test_assert_word("unbounded", "(0..inf, 0..inf)", bc_text(u))
+    test_assert("unbounded width", not bc_has_bounded_width(u))
+    test_assert("unbounded height", not bc_has_bounded_height(u))
+    test_assert("bounded width", bc_has_bounded_width(l))
+    test_assert("bounded height", bc_has_bounded_height(l))
+    test_assert("eq", bc_eq(bc_loose(30.0, 40.0), l))
+    test_assert("not eq", not bc_eq(t, l))
+    -- tight in one axis only is not tight
+    test_assert("half tight", not bc_is_tight(bc(10.0, 10.0, 0.0, 5.0)))
+    test_assert("inf tight", bc_is_tight(bc(inf, inf, 0.0, 0.0)))
+}
+
+-- deflate (docs/04 §3): mins never below 0, finite max never below the new
+-- min, unbounded stays unbounded.
+task deflate() -> void {
+    pilot e = insets(5.0, 10.0, 15.0, 20.0)
+    test_assert_word("deflate normal", "(70..170, 30..80)", bc_text(bc_deflate(bc(100.0, 200.0, 50.0, 100.0), e)))
+    test_assert_word("deflate clamps mins at 0", "(0..170, 0..80)", bc_text(bc_deflate(bc(10.0, 200.0, 5.0, 100.0), e)))
+    test_assert_word("deflate max below min", "(0..0, 0..0)", bc_text(bc_deflate(bc(0.0, 20.0, 0.0, 10.0), e)))
+    test_assert_word("deflate keeps inf", "(0..inf, 0..inf)", bc_text(bc_deflate(bc_unbounded(), e)))
+    test_assert_word("deflate tight", "(70..70, 30..30)", bc_text(bc_deflate(bc_tight(100.0, 50.0), e)))
+}
+
+task constrain() -> void {
+    pilot c = bc(10.0, 100.0, 20.0, 50.0)
+    pilot s1 = bc_constrain(c, size(5.0, 70.0))
+    feq("constrain w up", 10.0, s1.w)
+    feq("constrain h down", 50.0, s1.h)
+    pilot s2 = bc_constrain(c, size(40.0, 30.0))
+    feq("constrain inside w", 40.0, s2.w)
+    feq("constrain inside h", 30.0, s2.h)
+    pilot zero = 0.0
+    pilot nan = zero / zero
+    feq("constrain NaN -> min", 10.0, bc_constrain_w(c, nan))
+    feq("constrain NaN h -> min", 20.0, bc_constrain_h(c, nan))
+    feq("constrain inf -> max", 100.0, bc_constrain_w(c, f_infinity()))
+    pilot b = bc_biggest(c)
+    feq("biggest w", 100.0, b.w)
+    feq("biggest h", 50.0, b.h)
+    pilot sm = bc_smallest(c)
+    feq("smallest w", 10.0, sm.w)
+    feq("smallest h", 20.0, sm.h)
+    pilot bf = bc_biggest_finite(bc(3.0, f_infinity(), 4.0, 9.0))
+    feq("biggest finite falls back to min", 3.0, bf.w)
+    feq("biggest finite keeps bounded", 9.0, bf.h)
+}
+
+task loosen_enforce() -> void {
+    test_assert_word("loosen", "(0..100, 0..50)", bc_text(bc_loosen(bc(10.0, 100.0, 20.0, 50.0))))
+    -- enforce: clamp each bound into the parent's range
+    test_assert_word("enforce inside", "(20..80, 10..40)", bc_text(bc_enforce(bc(20.0, 80.0, 10.0, 40.0), bc(0.0, 100.0, 0.0, 50.0))))
+    test_assert_word("enforce clamps", "(50..100, 0..50)", bc_text(bc_enforce(bc(0.0, 500.0, 0.0, f_infinity()), bc(50.0, 100.0, 0.0, 50.0))))
+    test_assert_word("enforce tight parent wins", "(30..30, 40..40)", bc_text(bc_enforce(bc_tight(100.0, 50.0), bc_tight(30.0, 40.0))))
+}
+
+task sanitize() -> void {
+    pilot zero = 0.0
+    pilot nan = zero / zero
+    pilot inf = f_infinity()
+    test_assert_word("NaN mins and max", "(0..inf, 0..0)", bc_text(bc_sanitize(bc(nan, nan, -5.0, -9.0))))
+    test_assert_word("max below min", "(10..10, 0..inf)", bc_text(bc_sanitize(bc(10.0, 5.0, inf, inf))))
+    test_assert("sanitized is normalized", bc_is_normalized(bc_sanitize(bc(nan, -1.0, inf, nan))))
+    test_assert("raw NaN is not normalized", not bc_is_normalized(bc(nan, 1.0, 0.0, 1.0)))
+    test_assert("negative max is not normalized", not bc_is_normalized(bc(0.0, -1.0, 0.0, 1.0)))
+    test_assert("inf min is not normalized", not bc_is_normalized(bc(inf, inf, 0.0, 1.0)))
+    test_assert("a normal set is normalized", bc_is_normalized(bc(1.0, 2.0, 0.0, inf)))
+}
+
+task fmt() -> void {
+    test_assert_word("1dp int", "1280.0", fmt_1dp(1280.0))
+    test_assert_word("1dp half", "74.5", fmt_1dp(74.5))
+    test_assert_word("1dp rounds", "33.3", fmt_1dp(100.0 / 3.0))
+    test_assert_word("1dp rounds up", "66.7", fmt_1dp(200.0 / 3.0))
+    test_assert_word("1dp half away from zero", "0.3", fmt_1dp(0.25))
+    test_assert_word("1dp negative", "-100.0", fmt_1dp(-100.0))
+    test_assert_word("1dp negative fraction", "-0.3", fmt_1dp(-0.25))
+    pilot zero = 0.0
+    test_assert_word("1dp negative zero", "0.0", fmt_1dp(0.0 - zero))
+    test_assert_word("1dp tiny negative", "0.0", fmt_1dp(-0.01))
+    test_assert_word("1dp inf", "inf", fmt_1dp(f_infinity()))
+    test_assert_word("1dp nan", "nan", fmt_1dp(zero / zero))
+    test_assert_word("compact int", "1264", fmt_compact(1264.0))
+    test_assert_word("compact fraction", "12.5", fmt_compact(12.5))
+    test_assert_word("compact zero", "0", fmt_compact(0.0))
+    test_assert_word("compact inf", "inf", fmt_compact(f_infinity()))
+    test_assert_word("compact -inf", "-inf", fmt_compact(0.0 - f_infinity()))
+}
+
+task main() {
+    construct()
+    deflate()
+    constrain()
+    loosen_enforce()
+    sanitize()
+    fmt()
+}

@@ -200,6 +200,29 @@ task layout_inf() -> num {
     give back g_inf
 }
 
+-- Setter sanitization (docs/07 §6.2), so the hot path never sees NaN:
+-- a length (padding, margin, size, gap, offset) that is NaN, negative or
+-- infinite becomes 0.
+task san_len(v: num) -> num {
+    if not (v >= 0.0) { give back 0.0 }
+    if v == g_inf { give back 0.0 }
+    give back v
+}
+
+-- A max limit: NaN means unbounded; below `lo` lifts to `lo`.
+task san_max(lo: num, v: num) -> num {
+    if v != v { give back g_inf }
+    if v < lo { give back lo }
+    give back v
+}
+
+-- An offset or alignment factor: NaN or infinite becomes 0 (negative allowed).
+task san_any(v: num) -> num {
+    if v != v { give back 0.0 }
+    if v == g_inf or v == 0.0 - g_inf { give back 0.0 }
+    give back v
+}
+
 -- ------------------------------------------------------------ lifetime
 
 -- Fresh tree. Resets every column (one live tree per process).
@@ -1008,7 +1031,7 @@ task box_set_width(t: LayoutTree, id: int, w: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_w_kind[i] = DIM_PX
-    cf_w[i] = w
+    cf_w[i] = san_len(w)
     mark_idx(i)
 }
 
@@ -1016,7 +1039,7 @@ task box_set_height(t: LayoutTree, id: int, h: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_h_kind[i] = DIM_PX
-    cf_h[i] = h
+    cf_h[i] = san_len(h)
     mark_idx(i)
 }
 
@@ -1030,7 +1053,7 @@ task box_set_width_percent(t: LayoutTree, id: int, p: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_w_kind[i] = DIM_PERCENT
-    cf_w[i] = p
+    cf_w[i] = san_len(p)
     mark_idx(i)
 }
 
@@ -1038,7 +1061,7 @@ task box_set_height_percent(t: LayoutTree, id: int, p: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_h_kind[i] = DIM_PERCENT
-    cf_h[i] = p
+    cf_h[i] = san_len(p)
     mark_idx(i)
 }
 
@@ -1060,10 +1083,10 @@ task box_set_height_auto(t: LayoutTree, id: int) -> void {
 task box_set_limits(t: LayoutTree, id: int, min_w: num, max_w: num, min_h: num, max_h: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    cf_min_w[i] = min_w
-    cf_max_w[i] = max_w
-    cf_min_h[i] = min_h
-    cf_max_h[i] = max_h
+    cf_min_w[i] = san_len(min_w)
+    cf_max_w[i] = san_max(cf_min_w[i], max_w)
+    cf_min_h[i] = san_len(min_h)
+    cf_max_h[i] = san_max(cf_min_h[i], max_h)
     mark_idx(i)
 }
 
@@ -1071,17 +1094,17 @@ task box_set_limits(t: LayoutTree, id: int, min_w: num, max_w: num, min_h: num, 
 task box_set_aspect_ratio(t: LayoutTree, id: int, r: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    cf_aspect[i] = r
+    cf_aspect[i] = san_len(r)
     mark_idx(i)
 }
 
 task node_set_padding(t: LayoutTree, id: int, top: num, right: num, bottom: num, left: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    pad_t[i] = top
-    pad_r[i] = right
-    pad_b[i] = bottom
-    pad_l[i] = left
+    pad_t[i] = san_len(top)
+    pad_r[i] = san_len(right)
+    pad_b[i] = san_len(bottom)
+    pad_l[i] = san_len(left)
     mark_idx(i)
 }
 
@@ -1092,10 +1115,10 @@ task node_set_padding_all(t: LayoutTree, id: int, v: num) -> void {
 task node_set_margin(t: LayoutTree, id: int, top: num, right: num, bottom: num, left: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    mar_t[i] = top
-    mar_r[i] = right
-    mar_b[i] = bottom
-    mar_l[i] = left
+    mar_t[i] = san_len(top)
+    mar_r[i] = san_len(right)
+    mar_b[i] = san_len(bottom)
+    mar_l[i] = san_len(left)
     mark_parent_data(t, id)
 }
 
@@ -1110,8 +1133,8 @@ task node_set_align(t: LayoutTree, id: int, x: num, y: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     al_set[i] = 1
-    al_x[i] = x
-    al_y[i] = y
+    al_x[i] = san_any(x)
+    al_y[i] = san_any(y)
     mark_idx(i)
 }
 
@@ -1153,7 +1176,7 @@ task flex_set_main_size(t: LayoutTree, id: int, s: int) -> void {
 task flex_set_gap(t: LayoutTree, id: int, g: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    fx_gap[i] = g
+    fx_gap[i] = san_len(g)
     mark_idx(i)
 }
 
@@ -1161,7 +1184,7 @@ task flex_set_gap(t: LayoutTree, id: int, g: num) -> void {
 task flex_child_set_grow(t: LayoutTree, id: int, grow: num, fit: int) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    fc_grow[i] = grow
+    fc_grow[i] = san_len(grow)
     fc_fit[i] = fit
     mark_parent_data(t, id)
 }
@@ -1171,15 +1194,15 @@ task flex_child_set_grow(t: LayoutTree, id: int, grow: num, fit: int) -> void {
 task flex_child_set_shrink(t: LayoutTree, id: int, shrink: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    fc_shrink[i] = shrink
+    fc_shrink[i] = san_len(shrink)
     mark_parent_data(t, id)
 }
 
 task wrap_set_spacing(t: LayoutTree, id: int, spacing: num, run_spacing: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    fx_gap[i] = spacing
-    wr_run_spacing[i] = run_spacing
+    fx_gap[i] = san_len(spacing)
+    wr_run_spacing[i] = san_len(run_spacing)
     mark_idx(i)
 }
 
@@ -1199,12 +1222,13 @@ task pos_set(t: LayoutTree, id: int, bit: int, v: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     ps_mask[i] = ps_mask[i] | bit
-    if bit == POS_LEFT { ps_l[i] = v }
-    if bit == POS_TOP { ps_t[i] = v }
-    if bit == POS_RIGHT { ps_r[i] = v }
-    if bit == POS_BOTTOM { ps_b[i] = v }
-    if bit == POS_WIDTH { ps_w[i] = v }
-    if bit == POS_HEIGHT { ps_h[i] = v }
+    pilot sv = san_any(v)
+    if bit == POS_LEFT { ps_l[i] = sv }
+    if bit == POS_TOP { ps_t[i] = sv }
+    if bit == POS_RIGHT { ps_r[i] = sv }
+    if bit == POS_BOTTOM { ps_b[i] = sv }
+    if bit == POS_WIDTH { ps_w[i] = san_len(v) }
+    if bit == POS_HEIGHT { ps_h[i] = san_len(v) }
     mark_parent_data(t, id)
 }
 
@@ -1262,9 +1286,9 @@ task text_get(t: LayoutTree, id: int) -> word {
 task text_set_metrics(t: LayoutTree, id: int, advance: num, line_height: num, ascent: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    tx_adv[i] = advance
-    tx_line_h[i] = line_height
-    tx_ascent[i] = ascent
+    tx_adv[i] = san_len(advance)
+    tx_line_h[i] = san_len(line_height)
+    tx_ascent[i] = san_len(ascent)
     tx_rev[i] = tx_rev[i] + 1
     mark_idx(i)
 }
