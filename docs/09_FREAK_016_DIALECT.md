@@ -65,6 +65,11 @@ This is the flat, cache-friendly layout the bible asks for (§1.2, §5.1), spell
 * `err` cannot be a field name and `got` cannot be a binding name.
 * A library package must declare at least one `[modules]` entry, and a module's `use self::x` imports must be listed above it.
 * No FFI callbacks into FREAK yet (`docs/native-ffi.md` in Freak-lang): a Win32 `WndProc` needs either the upstream callback feature or a tiny C trampoline. Tracked for Phase 1A.
+* Assigning an empty literal to a typed module global (`xs = []` where `pilot mut xs: List<int>`) fails type checking ("cannot assign List<word> to List<int>"): the literal is not typed from the target. Bind a typed local first: `pilot e: List<int> = []` then `xs = e`. (`photon_layout::tree::layout_tree_new`.)
+* Module globals (`pilot mut`, including `List`s) imported with `use self::mod::{name}` from another module of the same package are shared, readable and writable there. `photon_layout` relies on this: `layout`/`dump` index the columns owned by `tree`. One consequence of column globals: a package holds ONE live arena per process (`layout_tree_new()` resets the columns).
+* `freak build <file>` inside a package refuses a source that is not declared under `project.entry`, `[modules]` or `[tests]` ("Package binding error"). Declare a benchmark under `[tests]` (it then also runs in `freak test`, so it must assert correctness only, never timings) and build it with `freak build bench/x.fk --opt=3 -o OUT`.
+* Monotonic time: `time::monotonic_ns()` (int nanoseconds, `CLOCK_MONOTONIC`) works on LLVM and C; `time::now_ms()` is wall-clock milliseconds.
+* Perf (LLVM, 2.1 GHz Xeon): a `List<num>` global index costs a few ns; a shape allocation about 70 ns. Hot loops (layout) pass numbers and write results into columns instead of returning shapes.
 
 ## 5. Tests
 
