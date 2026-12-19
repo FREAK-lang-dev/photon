@@ -1,0 +1,78 @@
+-- photon_test::crc: CRC-32 (IEEE 802.3, the PNG chunk checksum) and Adler-32
+-- (the zlib stream checksum).
+
+-- Reflected IEEE 802.3 polynomial (PNG spec, Annex D). Never changes.
+fixed pilot CRC32_POLY: int = 0xEDB88320
+-- Largest prime below 2^16 (RFC 1950 §2.2). Never changes.
+fixed pilot ADLER_MOD: int = 65521
+-- Most bytes that can be summed before Adler's `b` can overflow 32 bits
+-- (zlib's NMAX). We have 64-bit ints, so this is conservative; kept so the
+-- deferred-modulo loop matches the reference algorithm.
+fixed pilot ADLER_NMAX: int = 5552
+
+-- 256-entry lookup table, built once on first use.
+pilot mut crc_table: List<int> = []
+
+task crc_table_init() -> void {
+    if crc_table.length() == 256 { give back }
+    for each n in 0..256 {
+        pilot mut c = n
+        repeat 8 times {
+            if (c & 1) == 1 { c = CRC32_POLY ^ (c >> 1) } else { c = c >> 1 }
+        }
+        crc_table.push(c)
+    }
+}
+
+-- Continue a running CRC over buf[from .. from+count). Start with crc = 0.
+task crc32_update(crc: int, buf: ByteBuffer, from: int, count: int) -> int {
+    crc_table_init()
+    pilot mut c = (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+    pilot mut i = from
+    pilot stop = from + count
+    repeat while i < stop {
+        c = crc_table[(c ^ buf.byte_at(i)) & 0xFF] ^ (c >> 8)
+        i += 1
+    }
+    give back (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+-- CRC-32 of buf[from .. from+count).
+task crc32(buf: ByteBuffer, from: int, count: int) -> int {
+    give back crc32_update(0, buf, from, count)
+}
+
+-- CRC-32 of the bytes of a word (used for chunk type names in tests).
+task crc32_word(text: word) -> int {
+    crc_table_init()
+    pilot mut c = 0xFFFFFFFF
+    for each i in 0..text.length() {
+        c = crc_table[(c ^ text.byte_at(i)) & 0xFF] ^ (c >> 8)
+    }
+    give back (c ^ 0xFFFFFFFF) & 0xFFFFFFFF
+}
+
+-- Continue a running Adler-32 over buf[from .. from+count). Start with 1.
+task adler32_update(adler: int, buf: ByteBuffer, from: int, count: int) -> int {
+    pilot mut a = adler & 0xFFFF
+    pilot mut b = (adler >> 16) & 0xFFFF
+    pilot mut i = from
+    pilot stop = from + count
+    repeat while i < stop {
+        pilot mut chunk_end = i + ADLER_NMAX
+        if chunk_end > stop { chunk_end = stop }
+        repeat while i < chunk_end {
+            a += buf.byte_at(i)
+            b += a
+            i += 1
+        }
+        a = a % ADLER_MOD
+        b = b % ADLER_MOD
+    }
+    give back (b << 16) | a
+}
+
+-- Adler-32 of buf[from .. from+count).
+task adler32(buf: ByteBuffer, from: int, count: int) -> int {
+    give back adler32_update(1, buf, from, count)
+}
