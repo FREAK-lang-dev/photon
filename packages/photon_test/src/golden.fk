@@ -1,0 +1,169 @@
+-- photon_test::golden: compare a rendered Image against golden/<name>.png
+-- (docs/07 §3, docs/09 §5).
+--
+-- Golden root: $PHOTON_GOLDEN_DIR when set, else the `golden/` directory
+-- next to the nearest BIBLE.md found walking up from the working directory
+-- (the Photon repo root), else ./golden.
+-- Artifacts: $PHOTON_TEST_OUT when set, else ./test_out (ignored by git).
+-- PHOTON_UPDATE_GOLDENS=1 is the only way a golden is (re)written.
+use self::image::{Image, image_release}
+use self::png::{PngResult, png_read_file, png_write_file, png_error_text, PNG_OK}
+use self::diff::{DiffReport, diff_images_ratio, diff_report_json, diff_summary, diff_heatmap, diff_report_release, diff_json_string}
+
+-- File that marks the Photon repo root (the spec's entry point).
+fixed pilot GOLDEN_ROOT_MARKER: word = "BIBLE.md"
+
+task golden_is_sep(c: int) -> bool {
+    give back c == 47 or c == 92
+}
+
+-- Strip trailing path separators (but keep a lone "/").
+task golden_trim_sep(path: word) -> word {
+    pilot mut n = path.length()
+    repeat while n > 1 and golden_is_sep(path.byte_at(n - 1)) { n -= 1 }
+    give back path.substring(0, n)
+}
+
+-- Parent directory of `path`, or "" when there is none.
+task golden_parent(path: word) -> word {
+    pilot p = golden_trim_sep(path)
+    pilot mut i = p.length() - 1
+    repeat while i >= 0 {
+        if golden_is_sep(p.byte_at(i)) {
+            if i == 0 { give back p.substring(0, 1) }
+            give back p.substring(0, i)
+        }
+        i -= 1
+    }
+    give back ""
+}
+
+-- Create `path` and any missing parents (errors ignored; callers check the
+-- write that follows).
+task golden_mkdir_p(path: word) -> void {
+    pilot p = golden_trim_sep(path)
+    if p == "" or fs::exists(p) { give back }
+    for each i in 1..p.length() {
+        if golden_is_sep(p.byte_at(i)) {
+            pilot part = p.substring(0, i)
+            if not fs::exists(part) { fs::make_dir(part) }
+        }
+    }
+    fs::make_dir(p)
+}
+
+-- Directory holding the golden PNGs (see the module comment).
+task golden_root() -> word {
+    pilot env = process::env("PHOTON_GOLDEN_DIR")
+    if env != "" { give back golden_trim_sep(env) }
+    pilot t = fs::canonical_path(".")
+    pilot mut dir = ""
+    if fs::result_ok(t) { dir = fs::result_word(t) }
+    fs::result_release(t)
+    repeat while dir != "" {
+        if fs::exists(dir + "/" + GOLDEN_ROOT_MARKER) { give back dir + "/golden" }
+        pilot up = golden_parent(dir)
+        if up == dir { give back "golden" }
+        dir = up
+    }
+    give back "golden"
+}
+
+task golden_path(name: word) -> word {
+    give back golden_root() + "/" + name + ".png"
+}
+
+task golden_out_dir() -> word {
+    pilot env = process::env("PHOTON_TEST_OUT")
+    if env != "" { give back golden_trim_sep(env) }
+    give back "test_out"
+}
+
+task golden_update_mode() -> bool {
+    give back process::env("PHOTON_UPDATE_GOLDENS") == "1"
+}
+
+-- JSON for failures that never reached the pixel diff.
+task golden_error_json(name: word, kind: word, detail: word, golden: word, actual_path: word) -> word {
+    pilot nl = "\n"
+    pilot mut j = "{" + nl
+    j = j + "  \"status\": \"FAIL\"," + nl
+    j = j + "  \"test_name\": " + diff_json_string(name) + "," + nl
+    j = j + "  \"error\": " + diff_json_string(kind) + "," + nl
+    j = j + "  \"detail\": " + diff_json_string(detail) + "," + nl
+    j = j + "  \"golden\": " + diff_json_string(golden) + "," + nl
+    if actual_path == "" {
+        j = j + "  \"artifacts\": " + "{" + "}" + nl
+    } else {
+        j = j + "  \"artifacts\": " + "{" + " \"actual\": " + diff_json_string(actual_path) + " }" + nl
+    }
+    give back j + "}"
+}
+
+-- Write the actual frame to the artifact dir; returns its path or "".
+task golden_save_actual(name: word, actual: Image) -> word {
+    pilot dir = golden_out_dir()
+    golden_mkdir_p(dir)
+    pilot path = dir + "/" + name + "_actual.png"
+    if png_write_file(path, actual) == PNG_OK { give back path }
+    give back ""
+}
+
+-- Full form: channel tolerance, allowed outlier ratio (fraction of pixels)
+-- and the Vulkan validation error count of the run (0 for CPU tests; any
+-- non-zero count fails the check). Prints one PASS line, or the JSON report
+-- on stdout and writes <out>/<name>_actual.png + <out>/<name>_diff.png.
+task golden_check_full(name: word, actual: Image, tol: int, max_outlier_ratio: num, vulkan_errors: int) -> bool {
+    pilot golden = golden_path(name)
+    if golden_update_mode() {
+        golden_mkdir_p(golden_root())
+        pilot code = png_write_file(golden, actual)
+        if code != PNG_OK {
+            say "FAIL " + name + ": cannot write golden " + golden + " (" + png_error_text(code) + ")"
+            give back false
+        }
+        say "GOLDEN UPDATED " + name + " -> " + golden
+        give back true
+    }
+    if not fs::exists(golden) {
+        pilot saved = golden_save_actual(name, actual)
+        say "FAIL " + name + ": golden missing at " + golden + "; rerun with PHOTON_UPDATE_GOLDENS=1 to create it"
+        say golden_error_json(name, "golden_missing", "no golden PNG at this path", golden, saved)
+        give back false
+    }
+    pilot g = png_read_file(golden)
+    if g.error_code != PNG_OK {
+        pilot saved = golden_save_actual(name, actual)
+        say "FAIL " + name + ": golden " + golden + " is unreadable (" + png_error_text(g.error_code) + ")"
+        say golden_error_json(name, "golden_unreadable", png_error_text(g.error_code), golden, saved)
+        image_release(g.img)
+        give back false
+    }
+    pilot r = diff_images_ratio(actual, g.img, tol, max_outlier_ratio)
+    pilot good = r.passed and vulkan_errors == 0
+    if good {
+        say diff_summary(r, name, vulkan_errors)
+    } else {
+        pilot dir = golden_out_dir()
+        golden_mkdir_p(dir)
+        pilot actual_path = dir + "/" + name + "_actual.png"
+        pilot diff_path = dir + "/" + name + "_diff.png"
+        pilot mut ap = ""
+        pilot mut dp = ""
+        if png_write_file(actual_path, actual) == PNG_OK { ap = actual_path }
+        pilot hm = diff_heatmap(actual, g.img, tol)
+        if png_write_file(diff_path, hm) == PNG_OK { dp = diff_path }
+        image_release(hm)
+        say diff_summary(r, name, vulkan_errors)
+        say diff_report_json(r, name, vulkan_errors, ap, dp)
+    }
+    diff_report_release(r)
+    image_release(g.img)
+    give back good
+}
+
+-- Strict golden check with channel tolerance `tol` (docs/07 §3.1: 2 for
+-- anti-aliased output, 0 for bit-exact).
+task golden_check(name: word, actual: Image, tol: int) -> bool {
+    give back golden_check_full(name, actual, tol, 0.0, 0)
+}
