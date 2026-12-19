@@ -1,0 +1,125 @@
+use std::test::{test_assert, test_assert_int}
+use self::f32::{f32_to_bits, f32_from_bits, f32_round}
+use self::math::{Rect, Point, rect, point, rect_intersect, rect_union, rect_eq, rect_contains, rect_is_empty, rect_intersects, rect_deflate, rect_inflate, insets, insets_all, insets_sanitized, radii, radii_fit, mat3_translate, mat3_scale, mat3_rotate, mat3_mul, mat3_apply, mat3_invert, mat3_apply_rect, mat3_is_invertible, snap_dp, dp_to_px, rect_to_px_out, f_infinity, f_is_finite, fsane, fmin, fmax, fclamp}
+
+task near(a: num, b: num) -> bool {
+    pilot d = a - b
+    give back d < 0.000001 and d > -0.000001
+}
+
+task same_rect(r: Rect, x: num, y: num, w: num, h: num) -> bool {
+    give back near(r.x, x) and near(r.y, y) and near(r.w, w) and near(r.h, h)
+}
+
+task f32_suite() -> void {
+    test_assert_int("f32 one", f32_to_bits(1.0), 1065353216)
+    test_assert_int("f32 minus two", f32_to_bits(-2.0), 3221225472)
+    test_assert_int("f32 zero", f32_to_bits(0.0), 0)
+    pilot nz = 0.0 * -1.0
+    test_assert_int("f32 negative zero", f32_to_bits(nz), 2147483648)
+    test_assert_int("f32 0.1", f32_to_bits(0.1), 1036831949)
+    test_assert_int("f32 1/3", f32_to_bits(1.0 / 3.0), 1051372203)
+    test_assert_int("f32 max", f32_to_bits(340282346638528859811704183484516925440.0), 2139095039)
+    test_assert_int("f32 overflow", f32_to_bits(340282366920938463463374607431768211456.0), 2139095040)
+    test_assert_int("f32 inf", f32_to_bits(f_infinity()), 2139095040)
+    test_assert_int("f32 -inf", f32_to_bits(0.0 - f_infinity()), 4286578688)
+    pilot zero = 0.0
+    test_assert_int("f32 nan", f32_to_bits(zero / zero), 2143289344)
+    -- Smallest subnormal 2^-149 and smallest normal 2^-126.
+    test_assert_int("f32 min subnormal", f32_to_bits(f32_from_bits(1)), 1)
+    test_assert_int("f32 min normal", f32_to_bits(f32_from_bits(8388608)), 8388608)
+    -- Ties to even: 1 + 2^-24 is halfway between 1 and 1 + 2^-23 -> rounds to 1.
+    test_assert_int("f32 tie even down", f32_to_bits(1.0 + 0.000000059604644775390625), 1065353216)
+    -- 1 + 3*2^-24 is halfway between 1+2^-23 (odd) and 1+2^-22 (even) -> rounds up.
+    test_assert_int("f32 tie even up", f32_to_bits(1.0 + 0.000000178813934326171875), 1065353218)
+    test_assert("f32 round 0.1", f32_round(0.1) == 0.100000001490116119384765625)
+    test_assert("f32 from bits 1.5", f32_from_bits(1069547520) == 1.5)
+    test_assert("f32 from bits -0", 1.0 / f32_from_bits(2147483648) < 0.0)
+    test_assert("f32 from bits nan", f32_from_bits(2143289344) != f32_from_bits(2143289344))
+    -- Every pattern in a sweep survives bits -> num -> bits.
+    pilot mut b = 0
+    pilot mut bad = 0
+    repeat while b < 2139095040 {
+        if f32_to_bits(f32_from_bits(b)) != b { bad += 1 }
+        if f32_to_bits(f32_from_bits(b | 2147483648)) != (b | 2147483648) { bad += 1 }
+        b += 7919
+    }
+    test_assert_int("f32 bit sweep roundtrip", bad, 0)
+}
+
+task rect_suite() -> void {
+    pilot a = rect(0.0, 0.0, 10.0, 10.0)
+    pilot b = rect(5.0, 5.0, 10.0, 10.0)
+    test_assert("intersect overlap", same_rect(rect_intersect(a, b), 5.0, 5.0, 5.0, 5.0))
+    test_assert("union overlap", same_rect(rect_union(a, b), 0.0, 0.0, 15.0, 15.0))
+    pilot c = rect(20.0, 0.0, 5.0, 5.0)
+    pilot none = rect_intersect(a, c)
+    test_assert("intersect disjoint empty", rect_is_empty(none))
+    test_assert("intersect disjoint no negative", none.w == 0.0 and none.h == 0.0)
+    test_assert("intersects disjoint", not rect_intersects(a, c))
+    -- Edge-sharing rects do not intersect (half-open).
+    pilot d = rect(10.0, 0.0, 5.0, 10.0)
+    test_assert("edge sharing", not rect_intersects(a, d))
+    test_assert("intersect edge empty", rect_is_empty(rect_intersect(a, d)))
+    test_assert("union ignores empty", same_rect(rect_union(a, rect(100.0, 100.0, 0.0, 0.0)), 0.0, 0.0, 10.0, 10.0))
+    test_assert("union of empties", rect_is_empty(rect_union(rect(1.0, 1.0, 0.0, 3.0), rect(4.0, 4.0, 2.0, -1.0))))
+    test_assert("intersect commutes", rect_eq(rect_intersect(a, b), rect_intersect(b, a)))
+    test_assert("union commutes", rect_eq(rect_union(a, b), rect_union(b, a)))
+    test_assert("intersect contained", same_rect(rect_intersect(a, rect(2.0, 3.0, 4.0, 5.0)), 2.0, 3.0, 4.0, 5.0))
+    test_assert("contains inside", rect_contains(a, point(0.0, 0.0)))
+    test_assert("contains right edge excluded", not rect_contains(a, point(10.0, 5.0)))
+    test_assert("contains bottom edge excluded", not rect_contains(a, point(5.0, 10.0)))
+    pilot zero = 0.0
+    pilot nan = zero / zero
+    test_assert("nan rect is empty", rect_is_empty(rect(0.0, 0.0, nan, 4.0)))
+    test_assert("deflate", same_rect(rect_deflate(a, insets(1.0, 2.0, 3.0, 4.0)), 4.0, 1.0, 4.0, 6.0))
+    test_assert("deflate clamps", same_rect(rect_deflate(a, insets_all(20.0)), 20.0, 20.0, 0.0, 0.0))
+    test_assert("inflate", same_rect(rect_inflate(a, insets_all(1.0)), -1.0, -1.0, 12.0, 12.0))
+    pilot s = insets_sanitized(insets(nan, 1.0, nan, 2.0))
+    test_assert("insets nan sanitized", s.top == 0.0 and s.bottom == 0.0 and s.right == 1.0 and s.left == 2.0)
+    pilot px = rect_to_px_out(rect(0.5, 0.25, 10.0, 10.0), 1.5)
+    test_assert_int("px out x", px.x, 0)
+    test_assert_int("px out y", px.y, 0)
+    test_assert_int("px out w", px.w, 16)
+    test_assert_int("px out h", px.h, 16)
+}
+
+task misc_suite() -> void {
+    test_assert("fmin", fmin(1.0, 2.0) == 1.0)
+    test_assert("fmax", fmax(1.0, 2.0) == 2.0)
+    test_assert("fclamp", fclamp(5.0, 0.0, 3.0) == 3.0)
+    test_assert("inf not finite", not f_is_finite(f_infinity()))
+    test_assert("finite", f_is_finite(12.5))
+    pilot zero = 0.0
+    test_assert("fsane nan", fsane(zero / zero) == 0.0)
+    test_assert("snap 1x", snap_dp(10.4, 1.0) == 10.0)
+    test_assert("snap 1.5x", near(snap_dp(10.4, 1.5), 10.666666666666666))
+    test_assert_int("dp to px", dp_to_px(10.0, 1.25), 13)
+    pilot r = radii_fit(radii(30.0, 30.0, 0.0, -4.0), 40.0, 100.0)
+    test_assert("radii fit scaled", near(r.tl, 20.0) and near(r.tr, 20.0))
+    test_assert("radii fit negative clamps", r.bl == 0.0)
+    pilot r2 = radii_fit(radii(4.0, 4.0, 4.0, 4.0), 40.0, 100.0)
+    test_assert("radii fit untouched", r2.tl == 4.0 and r2.br == 4.0)
+}
+
+task mat_suite() -> void {
+    pilot m = mat3_mul(mat3_translate(10.0, 20.0), mat3_scale(2.0, 3.0))
+    pilot p = mat3_apply(m, point(1.0, 1.0))
+    test_assert("scale then translate", near(p.x, 12.0) and near(p.y, 23.0))
+    pilot inv = mat3_invert(m)
+    pilot q = mat3_apply(inv, p)
+    test_assert("invert roundtrip", near(q.x, 1.0) and near(q.y, 1.0))
+    pilot rot = mat3_rotate(1.5707963267948966)
+    pilot rp = mat3_apply(rot, point(1.0, 0.0))
+    test_assert("rotate 90 maps +x to +y", near(rp.x, 0.0) and near(rp.y, 1.0))
+    test_assert("singular", not mat3_is_invertible(mat3_scale(0.0, 1.0)))
+    pilot bounds = mat3_apply_rect(rot, rect(0.0, 0.0, 2.0, 1.0))
+    test_assert("rotated bounds", same_rect(bounds, -1.0, 0.0, 1.0, 2.0))
+}
+
+task main() {
+    f32_suite()
+    rect_suite()
+    misc_suite()
+    mat_suite()
+}

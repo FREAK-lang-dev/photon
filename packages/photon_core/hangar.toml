@@ -1,0 +1,14 @@
+[project]
+name = "photon_core"
+version = "0.1.0"
+kind = "lib"
+description = "Photon bedrock: geometry, colour, generational slot maps, frame arena, big-endian byte reader, UTF-8 and the frozen GPU struct ABI, in pure FREAK."
+
+[modules]
+f32 = "src/f32.fk"
+math = "src/math.fk"
+
+[exports]
+
+[tests]
+math = "tests/math_test.fk"
