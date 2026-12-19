@@ -194,6 +194,11 @@ task handle_decode(buf: ByteBuffer, off: int) -> int {
 pilot mut abi_failures: int = 0
 pilot mut abi_report: word = ""
 
+-- The failure list of the last abi_self_check (empty when it passed).
+task abi_self_check_report() -> word {
+    give back abi_report
+}
+
 task abi_expect(label: word, actual: int, want: int) -> void {
     if actual != want {
         abi_failures += 1

@@ -14,7 +14,13 @@
 fixed pilot UTF8_REPLACEMENT: int = 65533
 
 -- Byte length of the sequence decoded by the last utf8_decode_at call.
+-- (Mutable globals cannot be exported from a package: other packages call
+-- utf8_decoded_len() instead.)
 pilot mut utf8_last_len: int = 0
+
+task utf8_decoded_len() -> int {
+    give back utf8_last_len
+}
 
 task utf8_cont(s: word, i: int) -> int {
     if i >= s.length() { give back -1 }
