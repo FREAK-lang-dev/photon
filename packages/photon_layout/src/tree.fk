@@ -1,0 +1,1366 @@
+-- photon_layout::tree: the flat-arena LayoutTree (docs/04 §2).
+--
+-- Nodes are photon_core SlotMap slots. Every LayoutNode field is a
+-- struct-of-arrays column (a module-global List indexed by
+-- handle_index(id)), see docs/09 §3. Links are NodeIds (generational
+-- handles, 0 = NODE_NULL), so a node's children are an intrusive doubly
+-- linked sibling list: parent, first_child, last_child, prev_sibling,
+-- next_sibling. There are no per-node lists anywhere.
+--
+-- Columns are module globals, so one process holds ONE live LayoutTree at a
+-- time: layout_tree_new() resets every column (0.16.1 shapes cannot own
+-- Lists; see docs/09 "traps").
+--
+-- Public tasks take and return NodeIds and validate them (stale ids are
+-- refused). Internal tasks take the column index `i` of a known-live node.
+
+use photon_core::{SlotMap, slot_map_new, slot_insert, slot_remove, slot_contains, slot_live_count, handle_index, handle_gen, HANDLE_NULL, f_infinity, f_is_finite}
+
+fixed pilot NODE_NULL: int = 0
+
+-- LayoutKind
+fixed pilot KIND_BOX: int = 0
+fixed pilot KIND_FLEX: int = 1
+fixed pilot KIND_STACK: int = 2
+fixed pilot KIND_WRAP: int = 3
+fixed pilot KIND_TEXT: int = 4
+fixed pilot KIND_SCROLL: int = 5
+
+-- NodeFlags
+fixed pilot FLAG_DIRTY_LAYOUT: int = 1
+fixed pilot FLAG_DIRTY_PAINT: int = 2
+fixed pilot FLAG_BOUNDARY: int = 4
+-- Set once the node has been laid out at least once (its cache is valid).
+fixed pilot FLAG_LAID_OUT: int = 8
+
+-- Dimension kinds for Box width/height.
+fixed pilot DIM_AUTO: int = 0
+fixed pilot DIM_PX: int = 1
+-- Percent of the incoming bounded max (value 0..100).
+fixed pilot DIM_PERCENT: int = 2
+
+-- Axis / Flex direction. SCROLL_BOTH only applies to ScrollViewport.
+fixed pilot AXIS_H: int = 0
+fixed pilot AXIS_V: int = 1
+fixed pilot AXIS_BOTH: int = 2
+
+-- MainAxisAlignment (also Wrap alignment and run alignment).
+fixed pilot MAIN_START: int = 0
+fixed pilot MAIN_CENTER: int = 1
+fixed pilot MAIN_END: int = 2
+fixed pilot MAIN_SPACE_BETWEEN: int = 3
+fixed pilot MAIN_SPACE_AROUND: int = 4
+fixed pilot MAIN_SPACE_EVENLY: int = 5
+
+-- CrossAxisAlignment. BASELINE only applies to a Row.
+fixed pilot CROSS_START: int = 0
+fixed pilot CROSS_CENTER: int = 1
+fixed pilot CROSS_END: int = 2
+fixed pilot CROSS_STRETCH: int = 3
+fixed pilot CROSS_BASELINE: int = 4
+
+-- MainAxisSize
+fixed pilot MAIN_SIZE_MAX: int = 0
+fixed pilot MAIN_SIZE_MIN: int = 1
+
+-- FlexFit: Tight = Flutter's Expanded, Loose = Flexible.
+fixed pilot FIT_TIGHT: int = 0
+fixed pilot FIT_LOOSE: int = 1
+
+-- Positioned mask bits (Option<f32> fields of a Stack child).
+fixed pilot POS_LEFT: int = 1
+fixed pilot POS_TOP: int = 2
+fixed pilot POS_RIGHT: int = 4
+fixed pilot POS_BOTTOM: int = 8
+fixed pilot POS_WIDTH: int = 16
+fixed pilot POS_HEIGHT: int = 32
+
+-- Text measurers (see photon_layout::measure).
+fixed pilot MEASURER_FIXED: int = 1
+
+-- The low 32 bits of a handle are its slot index (photon_core::arena).
+fixed pilot IDX_MASK: int = 4294967295
+
+shape LayoutTree {
+    slots: SlotMap
+}
+
+-- ------------------------------------------------------------ columns
+-- links
+pilot mut ln_self: List<int> = []
+pilot mut ln_parent: List<int> = []
+pilot mut ln_first: List<int> = []
+pilot mut ln_last: List<int> = []
+pilot mut ln_prev: List<int> = []
+pilot mut ln_next: List<int> = []
+pilot mut ln_count: List<int> = []
+pilot mut ln_depth: List<int> = []
+pilot mut ln_kind: List<int> = []
+pilot mut ln_flags: List<int> = []
+pilot mut ln_layout_count: List<int> = []
+pilot mut ln_name: List<word> = []
+-- cached input (last constraints + parent_uses_size)
+pilot mut lc_min_w: List<num> = []
+pilot mut lc_max_w: List<num> = []
+pilot mut lc_min_h: List<num> = []
+pilot mut lc_max_h: List<num> = []
+pilot mut lc_uses: List<int> = []
+-- output: size, offset (border box, relative to the parent), baseline
+-- (distance from the node's top, -1 = none), outer (margin box) size as the
+-- parent saw it, and the outer baseline.
+pilot mut sz_w: List<num> = []
+pilot mut sz_h: List<num> = []
+pilot mut off_x: List<num> = []
+pilot mut off_y: List<num> = []
+pilot mut bl: List<num> = []
+pilot mut ow: List<num> = []
+pilot mut oh: List<num> = []
+pilot mut obl: List<num> = []
+-- Box config (padding and margin apply to every kind)
+pilot mut cf_w_kind: List<int> = []
+pilot mut cf_w: List<num> = []
+pilot mut cf_h_kind: List<int> = []
+pilot mut cf_h: List<num> = []
+pilot mut cf_min_w: List<num> = []
+pilot mut cf_max_w: List<num> = []
+pilot mut cf_min_h: List<num> = []
+pilot mut cf_max_h: List<num> = []
+pilot mut cf_aspect: List<num> = []
+pilot mut pad_t: List<num> = []
+pilot mut pad_r: List<num> = []
+pilot mut pad_b: List<num> = []
+pilot mut pad_l: List<num> = []
+pilot mut mar_t: List<num> = []
+pilot mut mar_r: List<num> = []
+pilot mut mar_b: List<num> = []
+pilot mut mar_l: List<num> = []
+pilot mut al_set: List<int> = []
+pilot mut al_x: List<num> = []
+pilot mut al_y: List<num> = []
+-- Flex / Wrap container config
+pilot mut fx_dir: List<int> = []
+pilot mut fx_main_align: List<int> = []
+pilot mut fx_cross_align: List<int> = []
+pilot mut fx_main_size: List<int> = []
+pilot mut fx_gap: List<num> = []
+pilot mut wr_run_spacing: List<num> = []
+pilot mut wr_run_align: List<int> = []
+-- Flex child data
+pilot mut fc_grow: List<num> = []
+pilot mut fc_shrink: List<num> = []
+pilot mut fc_fit: List<int> = []
+-- Wrap scratch (written on the first child of each run during layout)
+pilot mut wr_start: List<int> = []
+pilot mut wr_rm: List<num> = []
+pilot mut wr_rc: List<num> = []
+pilot mut wr_rn: List<int> = []
+-- Positioned (Stack child)
+pilot mut ps_mask: List<int> = []
+pilot mut ps_l: List<num> = []
+pilot mut ps_t: List<num> = []
+pilot mut ps_r: List<num> = []
+pilot mut ps_b: List<num> = []
+pilot mut ps_w: List<num> = []
+pilot mut ps_h: List<num> = []
+-- TextLeaf
+pilot mut tx_text: List<word> = []
+pilot mut tx_measurer: List<int> = []
+pilot mut tx_adv: List<num> = []
+pilot mut tx_line_h: List<num> = []
+pilot mut tx_ascent: List<num> = []
+pilot mut tx_max_lines: List<int> = []
+pilot mut tx_rev: List<int> = []
+pilot mut tx_c_rev: List<int> = []
+pilot mut tx_c_maxw: List<num> = []
+pilot mut tx_c_w: List<num> = []
+pilot mut tx_c_h: List<num> = []
+pilot mut tx_c_lines: List<int> = []
+pilot mut tx_measure_count: List<int> = []
+-- ScrollViewport
+pilot mut sc_axis: List<int> = []
+pilot mut sc_x: List<num> = []
+pilot mut sc_y: List<num> = []
+pilot mut sc_cw: List<num> = []
+pilot mut sc_ch: List<num> = []
+pilot mut sc_fill: List<int> = []
+
+-- dirty relayout boundaries (NodeIds), sorted by depth at flush time
+pilot mut dirty_q: List<int> = []
+-- traversal scratch stack
+pilot mut walk: List<int> = []
+
+-- Cached +inf so hot paths do not divide by zero every call.
+pilot mut g_inf: num = 0.0
+
+task idx(h: int) -> int {
+    give back h & IDX_MASK
+}
+
+task layout_inf() -> num {
+    give back g_inf
+}
+
+-- ------------------------------------------------------------ lifetime
+
+-- Fresh tree. Resets every column (one live tree per process).
+task layout_tree_new() -> LayoutTree {
+    g_inf = f_infinity()
+    pilot ei1: List<int> = []
+    ln_self = ei1
+    pilot ei2: List<int> = []
+    ln_parent = ei2
+    pilot ei3: List<int> = []
+    ln_first = ei3
+    pilot ei4: List<int> = []
+    ln_last = ei4
+    pilot ei5: List<int> = []
+    ln_prev = ei5
+    pilot ei6: List<int> = []
+    ln_next = ei6
+    pilot ei7: List<int> = []
+    ln_count = ei7
+    pilot ei8: List<int> = []
+    ln_depth = ei8
+    pilot ei9: List<int> = []
+    ln_kind = ei9
+    pilot ei10: List<int> = []
+    ln_flags = ei10
+    pilot ei11: List<int> = []
+    ln_layout_count = ei11
+    pilot ew1: List<word> = []
+    ln_name = ew1
+    pilot en1: List<num> = []
+    lc_min_w = en1
+    pilot en2: List<num> = []
+    lc_max_w = en2
+    pilot en3: List<num> = []
+    lc_min_h = en3
+    pilot en4: List<num> = []
+    lc_max_h = en4
+    pilot ei12: List<int> = []
+    lc_uses = ei12
+    pilot en5: List<num> = []
+    sz_w = en5
+    pilot en6: List<num> = []
+    sz_h = en6
+    pilot en7: List<num> = []
+    off_x = en7
+    pilot en8: List<num> = []
+    off_y = en8
+    pilot en9: List<num> = []
+    bl = en9
+    pilot en10: List<num> = []
+    ow = en10
+    pilot en11: List<num> = []
+    oh = en11
+    pilot en12: List<num> = []
+    obl = en12
+    pilot ei13: List<int> = []
+    cf_w_kind = ei13
+    pilot en13: List<num> = []
+    cf_w = en13
+    pilot ei14: List<int> = []
+    cf_h_kind = ei14
+    pilot en14: List<num> = []
+    cf_h = en14
+    pilot en15: List<num> = []
+    cf_min_w = en15
+    pilot en16: List<num> = []
+    cf_max_w = en16
+    pilot en17: List<num> = []
+    cf_min_h = en17
+    pilot en18: List<num> = []
+    cf_max_h = en18
+    pilot en19: List<num> = []
+    cf_aspect = en19
+    pilot en20: List<num> = []
+    pad_t = en20
+    pilot en21: List<num> = []
+    pad_r = en21
+    pilot en22: List<num> = []
+    pad_b = en22
+    pilot en23: List<num> = []
+    pad_l = en23
+    pilot en24: List<num> = []
+    mar_t = en24
+    pilot en25: List<num> = []
+    mar_r = en25
+    pilot en26: List<num> = []
+    mar_b = en26
+    pilot en27: List<num> = []
+    mar_l = en27
+    pilot ei15: List<int> = []
+    al_set = ei15
+    pilot en28: List<num> = []
+    al_x = en28
+    pilot en29: List<num> = []
+    al_y = en29
+    pilot ei16: List<int> = []
+    fx_dir = ei16
+    pilot ei17: List<int> = []
+    fx_main_align = ei17
+    pilot ei18: List<int> = []
+    fx_cross_align = ei18
+    pilot ei19: List<int> = []
+    fx_main_size = ei19
+    pilot en30: List<num> = []
+    fx_gap = en30
+    pilot en31: List<num> = []
+    wr_run_spacing = en31
+    pilot ei20: List<int> = []
+    wr_run_align = ei20
+    pilot en32: List<num> = []
+    fc_grow = en32
+    pilot en33: List<num> = []
+    fc_shrink = en33
+    pilot ei21: List<int> = []
+    fc_fit = ei21
+    pilot ei22: List<int> = []
+    wr_start = ei22
+    pilot en34: List<num> = []
+    wr_rm = en34
+    pilot en35: List<num> = []
+    wr_rc = en35
+    pilot ei23: List<int> = []
+    wr_rn = ei23
+    pilot ei24: List<int> = []
+    ps_mask = ei24
+    pilot en36: List<num> = []
+    ps_l = en36
+    pilot en37: List<num> = []
+    ps_t = en37
+    pilot en38: List<num> = []
+    ps_r = en38
+    pilot en39: List<num> = []
+    ps_b = en39
+    pilot en40: List<num> = []
+    ps_w = en40
+    pilot en41: List<num> = []
+    ps_h = en41
+    pilot ew2: List<word> = []
+    tx_text = ew2
+    pilot ei25: List<int> = []
+    tx_measurer = ei25
+    pilot en42: List<num> = []
+    tx_adv = en42
+    pilot en43: List<num> = []
+    tx_line_h = en43
+    pilot en44: List<num> = []
+    tx_ascent = en44
+    pilot ei26: List<int> = []
+    tx_max_lines = ei26
+    pilot ei27: List<int> = []
+    tx_rev = ei27
+    pilot ei28: List<int> = []
+    tx_c_rev = ei28
+    pilot en45: List<num> = []
+    tx_c_maxw = en45
+    pilot en46: List<num> = []
+    tx_c_w = en46
+    pilot en47: List<num> = []
+    tx_c_h = en47
+    pilot ei29: List<int> = []
+    tx_c_lines = ei29
+    pilot ei30: List<int> = []
+    tx_measure_count = ei30
+    pilot ei31: List<int> = []
+    sc_axis = ei31
+    pilot en48: List<num> = []
+    sc_x = en48
+    pilot en49: List<num> = []
+    sc_y = en49
+    pilot en50: List<num> = []
+    sc_cw = en50
+    pilot en51: List<num> = []
+    sc_ch = en51
+    pilot ei32: List<int> = []
+    sc_fill = ei32
+    pilot ei33: List<int> = []
+    dirty_q = ei33
+    pilot ei34: List<int> = []
+    walk = ei34
+    give back LayoutTree { slots: slot_map_new() }
+}
+
+-- Push one default row onto every column.
+task cols_push_row() -> void {
+    ln_self.push(0)
+    ln_parent.push(0)
+    ln_first.push(0)
+    ln_last.push(0)
+    ln_prev.push(0)
+    ln_next.push(0)
+    ln_count.push(0)
+    ln_depth.push(0)
+    ln_kind.push(0)
+    ln_flags.push(0)
+    ln_layout_count.push(0)
+    ln_name.push("")
+    lc_min_w.push(0.0)
+    lc_max_w.push(0.0)
+    lc_min_h.push(0.0)
+    lc_max_h.push(0.0)
+    lc_uses.push(0)
+    sz_w.push(0.0)
+    sz_h.push(0.0)
+    off_x.push(0.0)
+    off_y.push(0.0)
+    bl.push(-1.0)
+    ow.push(0.0)
+    oh.push(0.0)
+    obl.push(-1.0)
+    cf_w_kind.push(0)
+    cf_w.push(0.0)
+    cf_h_kind.push(0)
+    cf_h.push(0.0)
+    cf_min_w.push(0.0)
+    cf_max_w.push(0.0)
+    cf_min_h.push(0.0)
+    cf_max_h.push(0.0)
+    cf_aspect.push(0.0)
+    pad_t.push(0.0)
+    pad_r.push(0.0)
+    pad_b.push(0.0)
+    pad_l.push(0.0)
+    mar_t.push(0.0)
+    mar_r.push(0.0)
+    mar_b.push(0.0)
+    mar_l.push(0.0)
+    al_set.push(0)
+    al_x.push(0.0)
+    al_y.push(0.0)
+    fx_dir.push(0)
+    fx_main_align.push(0)
+    fx_cross_align.push(0)
+    fx_main_size.push(0)
+    fx_gap.push(0.0)
+    wr_run_spacing.push(0.0)
+    wr_run_align.push(0)
+    fc_grow.push(0.0)
+    fc_shrink.push(0.0)
+    fc_fit.push(0)
+    wr_start.push(0)
+    wr_rm.push(0.0)
+    wr_rc.push(0.0)
+    wr_rn.push(0)
+    ps_mask.push(0)
+    ps_l.push(0.0)
+    ps_t.push(0.0)
+    ps_r.push(0.0)
+    ps_b.push(0.0)
+    ps_w.push(0.0)
+    ps_h.push(0.0)
+    tx_text.push("")
+    tx_measurer.push(0)
+    tx_adv.push(0.0)
+    tx_line_h.push(0.0)
+    tx_ascent.push(0.0)
+    tx_max_lines.push(0)
+    tx_rev.push(0)
+    tx_c_rev.push(0)
+    tx_c_maxw.push(0.0)
+    tx_c_w.push(0.0)
+    tx_c_h.push(0.0)
+    tx_c_lines.push(0)
+    tx_measure_count.push(0)
+    sc_axis.push(0)
+    sc_x.push(0.0)
+    sc_y.push(0.0)
+    sc_cw.push(0.0)
+    sc_ch.push(0.0)
+    sc_fill.push(0)
+}
+
+-- Reset row i to a fresh node of `kind` (slots are reused after destroy).
+task node_reset(i: int, id: int, kind: int) -> void {
+    ln_self[i] = id
+    ln_parent[i] = 0
+    ln_first[i] = 0
+    ln_last[i] = 0
+    ln_prev[i] = 0
+    ln_next[i] = 0
+    ln_count[i] = 0
+    ln_depth[i] = 0
+    ln_kind[i] = kind
+    ln_flags[i] = FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT
+    ln_layout_count[i] = 0
+    ln_name[i] = ""
+    lc_min_w[i] = 0.0
+    lc_max_w[i] = 0.0
+    lc_min_h[i] = 0.0
+    lc_max_h[i] = 0.0
+    lc_uses[i] = 1
+    sz_w[i] = 0.0
+    sz_h[i] = 0.0
+    off_x[i] = 0.0
+    off_y[i] = 0.0
+    bl[i] = -1.0
+    ow[i] = 0.0
+    oh[i] = 0.0
+    obl[i] = -1.0
+    cf_w_kind[i] = DIM_AUTO
+    cf_w[i] = 0.0
+    cf_h_kind[i] = DIM_AUTO
+    cf_h[i] = 0.0
+    cf_min_w[i] = 0.0
+    cf_max_w[i] = g_inf
+    cf_min_h[i] = 0.0
+    cf_max_h[i] = g_inf
+    cf_aspect[i] = 0.0
+    pad_t[i] = 0.0
+    pad_r[i] = 0.0
+    pad_b[i] = 0.0
+    pad_l[i] = 0.0
+    mar_t[i] = 0.0
+    mar_r[i] = 0.0
+    mar_b[i] = 0.0
+    mar_l[i] = 0.0
+    al_set[i] = 0
+    al_x[i] = 0.0
+    al_y[i] = 0.0
+    fx_dir[i] = AXIS_H
+    fx_main_align[i] = MAIN_START
+    fx_cross_align[i] = CROSS_START
+    fx_main_size[i] = MAIN_SIZE_MAX
+    fx_gap[i] = 0.0
+    wr_run_spacing[i] = 0.0
+    wr_run_align[i] = MAIN_START
+    fc_grow[i] = 0.0
+    fc_shrink[i] = 0.0
+    fc_fit[i] = FIT_TIGHT
+    wr_start[i] = 0
+    wr_rm[i] = 0.0
+    wr_rc[i] = 0.0
+    wr_rn[i] = 0
+    ps_mask[i] = 0
+    ps_l[i] = 0.0
+    ps_t[i] = 0.0
+    ps_r[i] = 0.0
+    ps_b[i] = 0.0
+    ps_w[i] = 0.0
+    ps_h[i] = 0.0
+    tx_text[i] = ""
+    tx_measurer[i] = MEASURER_FIXED
+    tx_adv[i] = 8.0
+    tx_line_h[i] = 16.0
+    tx_ascent[i] = 12.0
+    tx_max_lines[i] = 0
+    tx_rev[i] = 1
+    tx_c_rev[i] = 0
+    tx_c_maxw[i] = -1.0
+    tx_c_w[i] = 0.0
+    tx_c_h[i] = 0.0
+    tx_c_lines[i] = 0
+    tx_measure_count[i] = 0
+    sc_axis[i] = AXIS_V
+    sc_x[i] = 0.0
+    sc_y[i] = 0.0
+    sc_cw[i] = 0.0
+    sc_ch[i] = 0.0
+    sc_fill[i] = 0
+}
+
+task node_new(t: LayoutTree, kind: int) -> int {
+    pilot id = slot_insert(t.slots)
+    pilot i = handle_index(id)
+    repeat while ln_self.length() <= i {
+        cols_push_row()
+    }
+    node_reset(i, id, kind)
+    give back id
+}
+
+task node_alive(t: LayoutTree, id: int) -> bool {
+    give back slot_contains(t.slots, id)
+}
+
+task layout_live_count(t: LayoutTree) -> int {
+    give back slot_live_count(t.slots)
+}
+
+-- ------------------------------------------------------------ dirty marking
+
+-- docs/04 §4.2, on a column index.
+task mark_idx(i: int) -> void {
+    pilot mut cur = i
+    repeat while true {
+        pilot f = ln_flags[cur]
+        if (f & FLAG_DIRTY_LAYOUT) != 0 { give back }
+        ln_flags[cur] = f | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT
+        if (f & FLAG_BOUNDARY) != 0 {
+            dirty_q.push(ln_self[cur])
+            give back
+        }
+        pilot p = ln_parent[cur]
+        if p == 0 { give back }
+        cur = p & IDX_MASK
+    }
+}
+
+task mark_needs_layout(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    mark_idx(handle_index(id))
+}
+
+-- Child data (flex factors, margin, Positioned fields) is read by the parent:
+-- the parent must re-run even when the child is a boundary.
+task mark_parent_data(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    pilot p = ln_parent[i]
+    mark_idx(i)
+    if p != 0 { mark_idx(p & IDX_MASK) }
+}
+
+task mark_needs_paint(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    ln_flags[i] = ln_flags[i] | FLAG_DIRTY_PAINT
+}
+
+task dirty_boundary_count() -> int {
+    give back dirty_q.length()
+}
+
+-- ------------------------------------------------------------ structure
+
+-- Re-derive depth for the subtree rooted at index i (depth of i given).
+task set_depth_subtree(i: int, d: int) -> void {
+    ln_depth[i] = d
+    pilot base = walk.length()
+    walk.push(i)
+    repeat while walk.length() > base {
+        pilot cur = walk.pop()
+        pilot cd = ln_depth[cur] + 1
+        pilot mut c = ln_first[cur]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            ln_depth[ci] = cd
+            if ln_first[ci] != 0 { walk.push(ci) }
+            c = ln_next[ci]
+        }
+    }
+}
+
+-- A node that changes parent loses its boundary status and must be laid
+-- out again by its new parent (its old boundary reason may not hold there).
+task detach_reset(ci: int) -> void {
+    ln_flags[ci] = (ln_flags[ci] | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT) & (0 - 1 - FLAG_BOUNDARY)
+}
+
+task is_ancestor_or_self(anc: int, i: int) -> bool {
+    pilot mut cur = i
+    repeat while true {
+        if cur == anc { give back true }
+        pilot p = ln_parent[cur]
+        if p == 0 { give back false }
+        cur = p & IDX_MASK
+    }
+    give back false
+}
+
+task unlink(pi: int, ci: int) -> void {
+    pilot prev = ln_prev[ci]
+    pilot next = ln_next[ci]
+    if prev == 0 { ln_first[pi] = next } else { ln_next[prev & IDX_MASK] = next }
+    if next == 0 { ln_last[pi] = prev } else { ln_prev[next & IDX_MASK] = prev }
+    ln_prev[ci] = 0
+    ln_next[ci] = 0
+    ln_parent[ci] = 0
+    ln_count[pi] = ln_count[pi] - 1
+}
+
+-- Detach `child` from its parent (no-op for a root). Marks the old parent.
+task node_detach(t: LayoutTree, child: int) -> bool {
+    if not slot_contains(t.slots, child) { give back false }
+    pilot ci = handle_index(child)
+    pilot p = ln_parent[ci]
+    if p == 0 { give back false }
+    pilot pi = p & IDX_MASK
+    mark_idx(pi)
+    unlink(pi, ci)
+    detach_reset(ci)
+    set_depth_subtree(ci, 0)
+    give back true
+}
+
+-- Insert `child` before `before` under `parent` (before = NODE_NULL appends).
+-- A child that already has a parent is moved. Refuses stale ids, cycles and
+-- a `before` that is not a child of `parent`. O(1) plus the depth refresh.
+task insert_before(t: LayoutTree, parent: int, child: int, before: int) -> bool {
+    if not slot_contains(t.slots, parent) { give back false }
+    if not slot_contains(t.slots, child) { give back false }
+    pilot pi = handle_index(parent)
+    pilot ci = handle_index(child)
+    if is_ancestor_or_self(ci, pi) { give back false }
+    if before != 0 {
+        if not slot_contains(t.slots, before) { give back false }
+        if ln_parent[handle_index(before)] != parent { give back false }
+        if before == child { give back false }
+    }
+    if ln_parent[ci] != 0 { node_detach(t, child) }
+    ln_parent[ci] = parent
+    if before == 0 {
+        pilot last = ln_last[pi]
+        ln_prev[ci] = last
+        ln_next[ci] = 0
+        if last == 0 { ln_first[pi] = child } else { ln_next[last & IDX_MASK] = child }
+        ln_last[pi] = child
+    } else {
+        pilot bi = handle_index(before)
+        pilot prev = ln_prev[bi]
+        ln_prev[ci] = prev
+        ln_next[ci] = before
+        ln_prev[bi] = child
+        if prev == 0 { ln_first[pi] = child } else { ln_next[prev & IDX_MASK] = child }
+    }
+    ln_count[pi] = ln_count[pi] + 1
+    detach_reset(ci)
+    set_depth_subtree(ci, ln_depth[pi] + 1)
+    mark_idx(pi)
+    give back true
+}
+
+task append_child(t: LayoutTree, parent: int, child: int) -> bool {
+    give back insert_before(t, parent, child, 0)
+}
+
+task remove_child(t: LayoutTree, parent: int, child: int) -> bool {
+    if not slot_contains(t.slots, parent) { give back false }
+    if not slot_contains(t.slots, child) { give back false }
+    if ln_parent[handle_index(child)] != parent { give back false }
+    give back node_detach(t, child)
+}
+
+-- Detach and free every node of the subtree (post-order). Stale handles to
+-- any of them fail afterwards (generations bump). Returns nodes freed.
+task destroy_subtree(t: LayoutTree, root: int) -> int {
+    if not slot_contains(t.slots, root) { give back 0 }
+    node_detach(t, root)
+    -- Collect the subtree in pre-order, then free in reverse (children first).
+    pilot base = walk.length()
+    pilot mut order: List<int> = []
+    walk.push(handle_index(root))
+    repeat while walk.length() > base {
+        pilot cur = walk.pop()
+        order.push(cur)
+        pilot mut c = ln_first[cur]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            walk.push(ci)
+            c = ln_next[ci]
+        }
+    }
+    pilot mut k = order.length() - 1
+    pilot mut freed = 0
+    repeat while k >= 0 {
+        pilot i = order[k]
+        if slot_remove(t.slots, ln_self[i]) { freed += 1 }
+        ln_parent[i] = 0
+        ln_first[i] = 0
+        ln_last[i] = 0
+        ln_prev[i] = 0
+        ln_next[i] = 0
+        ln_count[i] = 0
+        ln_flags[i] = 0
+        k -= 1
+    }
+    give back freed
+}
+
+-- ------------------------------------------------------------ link getters
+
+task node_parent(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back NODE_NULL }
+    give back ln_parent[handle_index(id)]
+}
+
+task node_first_child(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back NODE_NULL }
+    give back ln_first[handle_index(id)]
+}
+
+task node_last_child(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back NODE_NULL }
+    give back ln_last[handle_index(id)]
+}
+
+task node_next_sibling(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back NODE_NULL }
+    give back ln_next[handle_index(id)]
+}
+
+task node_prev_sibling(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back NODE_NULL }
+    give back ln_prev[handle_index(id)]
+}
+
+task node_child_count(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back 0 }
+    give back ln_count[handle_index(id)]
+}
+
+task node_depth(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back -1 }
+    give back ln_depth[handle_index(id)]
+}
+
+task node_kind(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back -1 }
+    give back ln_kind[handle_index(id)]
+}
+
+-- Nth child (0-based) or NODE_NULL. O(n), for tests and tools.
+task node_child_at(t: LayoutTree, id: int, n: int) -> int {
+    if not slot_contains(t.slots, id) { give back NODE_NULL }
+    pilot mut c = ln_first[handle_index(id)]
+    pilot mut k = 0
+    repeat while c != 0 {
+        if k == n { give back c }
+        c = ln_next[c & IDX_MASK]
+        k += 1
+    }
+    give back NODE_NULL
+}
+
+-- ------------------------------------------------------------ result getters
+
+task node_width(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back sz_w[handle_index(id)]
+}
+
+task node_height(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back sz_h[handle_index(id)]
+}
+
+task node_x(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back off_x[handle_index(id)]
+}
+
+task node_y(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back off_y[handle_index(id)]
+}
+
+-- Baseline from the node's top edge, or -1 when it has none.
+task node_baseline(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back -1.0 }
+    give back bl[handle_index(id)]
+}
+
+-- Absolute (root-relative) position: the sum of offsets up the parent chain.
+task node_world_x(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    pilot mut cur = handle_index(id)
+    pilot mut x = 0.0
+    repeat while true {
+        x = x + off_x[cur]
+        pilot p = ln_parent[cur]
+        if p == 0 { give back x }
+        cur = p & IDX_MASK
+    }
+    give back x
+}
+
+task node_world_y(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    pilot mut cur = handle_index(id)
+    pilot mut y = 0.0
+    repeat while true {
+        y = y + off_y[cur]
+        pilot p = ln_parent[cur]
+        if p == 0 { give back y }
+        cur = p & IDX_MASK
+    }
+    give back y
+}
+
+task node_layout_count(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back -1 }
+    give back ln_layout_count[handle_index(id)]
+}
+
+-- Sum of layout_count over a subtree (root included).
+task subtree_layout_count(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back 0 }
+    pilot base = walk.length()
+    pilot mut total = 0
+    walk.push(handle_index(id))
+    repeat while walk.length() > base {
+        pilot cur = walk.pop()
+        total += ln_layout_count[cur]
+        pilot mut c = ln_first[cur]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            walk.push(ci)
+            c = ln_next[ci]
+        }
+    }
+    give back total
+}
+
+task reset_layout_counts(t: LayoutTree) -> void {
+    for each i in 0..ln_layout_count.length() {
+        ln_layout_count[i] = 0
+    }
+}
+
+task node_flags(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back 0 }
+    give back ln_flags[handle_index(id)]
+}
+
+task node_is_boundary(t: LayoutTree, id: int) -> bool {
+    give back (node_flags(t, id) & FLAG_BOUNDARY) != 0
+}
+
+task node_needs_layout(t: LayoutTree, id: int) -> bool {
+    give back (node_flags(t, id) & FLAG_DIRTY_LAYOUT) != 0
+}
+
+-- Nearest ancestor-or-self relayout boundary (NODE_NULL if none yet).
+task node_relayout_boundary(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back NODE_NULL }
+    pilot mut cur = handle_index(id)
+    repeat while true {
+        if (ln_flags[cur] & FLAG_BOUNDARY) != 0 { give back ln_self[cur] }
+        pilot p = ln_parent[cur]
+        if p == 0 { give back NODE_NULL }
+        cur = p & IDX_MASK
+    }
+    give back NODE_NULL
+}
+
+task node_last_min_w(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back lc_min_w[handle_index(id)]
+}
+
+task node_last_max_w(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back lc_max_w[handle_index(id)]
+}
+
+task node_last_min_h(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back lc_min_h[handle_index(id)]
+}
+
+task node_last_max_h(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back lc_max_h[handle_index(id)]
+}
+
+-- Mark every live node dirty WITHOUT queueing (used before a forced full
+-- layout from the root, e.g. the benchmark or a DPI change).
+task layout_invalidate_all(t: LayoutTree) -> void {
+    for each i in 0..ln_flags.length() {
+        if slot_contains(t.slots, ln_self[i]) {
+            ln_flags[i] = ln_flags[i] | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT
+        }
+    }
+}
+
+-- ------------------------------------------------------------ config setters
+-- Every setter validates the id and marks what it invalidates.
+
+task node_set_name(t: LayoutTree, id: int, name: word) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    ln_name[handle_index(id)] = name
+}
+
+task node_name(t: LayoutTree, id: int) -> word {
+    if not slot_contains(t.slots, id) { give back "" }
+    give back ln_name[handle_index(id)]
+}
+
+task box_set_width(t: LayoutTree, id: int, w: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_w_kind[i] = DIM_PX
+    cf_w[i] = w
+    mark_idx(i)
+}
+
+task box_set_height(t: LayoutTree, id: int, h: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_h_kind[i] = DIM_PX
+    cf_h[i] = h
+    mark_idx(i)
+}
+
+task box_set_size(t: LayoutTree, id: int, w: num, h: num) -> void {
+    box_set_width(t, id, w)
+    box_set_height(t, id, h)
+}
+
+-- Percent (0..100) of the incoming bounded max; unbounded falls back to auto.
+task box_set_width_percent(t: LayoutTree, id: int, p: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_w_kind[i] = DIM_PERCENT
+    cf_w[i] = p
+    mark_idx(i)
+}
+
+task box_set_height_percent(t: LayoutTree, id: int, p: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_h_kind[i] = DIM_PERCENT
+    cf_h[i] = p
+    mark_idx(i)
+}
+
+task box_set_width_auto(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_w_kind[i] = DIM_AUTO
+    mark_idx(i)
+}
+
+task box_set_height_auto(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_h_kind[i] = DIM_AUTO
+    mark_idx(i)
+}
+
+-- min/max size limits (pass layout_inf() for "no max").
+task box_set_limits(t: LayoutTree, id: int, min_w: num, max_w: num, min_h: num, max_h: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_min_w[i] = min_w
+    cf_max_w[i] = max_w
+    cf_min_h[i] = min_h
+    cf_max_h[i] = max_h
+    mark_idx(i)
+}
+
+-- width / height ratio; 0 clears it.
+task box_set_aspect_ratio(t: LayoutTree, id: int, r: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    cf_aspect[i] = r
+    mark_idx(i)
+}
+
+task node_set_padding(t: LayoutTree, id: int, top: num, right: num, bottom: num, left: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    pad_t[i] = top
+    pad_r[i] = right
+    pad_b[i] = bottom
+    pad_l[i] = left
+    mark_idx(i)
+}
+
+task node_set_padding_all(t: LayoutTree, id: int, v: num) -> void {
+    node_set_padding(t, id, v, v, v, v)
+}
+
+task node_set_margin(t: LayoutTree, id: int, top: num, right: num, bottom: num, left: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    mar_t[i] = top
+    mar_r[i] = right
+    mar_b[i] = bottom
+    mar_l[i] = left
+    mark_parent_data(t, id)
+}
+
+task node_set_margin_all(t: LayoutTree, id: int, v: num) -> void {
+    node_set_margin(t, id, v, v, v, v)
+}
+
+-- Alignment of the child (Box) or of non-positioned children (Stack),
+-- x and y in -1..1 (-1 start, 0 center, 1 end). On a Box it also loosens
+-- the child constraints so the child can be smaller and be aligned.
+task node_set_align(t: LayoutTree, id: int, x: num, y: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    al_set[i] = 1
+    al_x[i] = x
+    al_y[i] = y
+    mark_idx(i)
+}
+
+task node_clear_align(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    al_set[i] = 0
+    mark_idx(i)
+}
+
+task flex_set_direction(t: LayoutTree, id: int, dir: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fx_dir[i] = dir
+    mark_idx(i)
+}
+
+task flex_set_main_align(t: LayoutTree, id: int, a: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fx_main_align[i] = a
+    mark_idx(i)
+}
+
+task flex_set_cross_align(t: LayoutTree, id: int, a: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fx_cross_align[i] = a
+    mark_idx(i)
+}
+
+task flex_set_main_size(t: LayoutTree, id: int, s: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fx_main_size[i] = s
+    mark_idx(i)
+}
+
+task flex_set_gap(t: LayoutTree, id: int, g: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fx_gap[i] = g
+    mark_idx(i)
+}
+
+-- Flex child data: grow factor and fit (FIT_TIGHT = Expanded, FIT_LOOSE = Flexible).
+task flex_child_set_grow(t: LayoutTree, id: int, grow: num, fit: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fc_grow[i] = grow
+    fc_fit[i] = fit
+    mark_parent_data(t, id)
+}
+
+-- Shrink factor: share of an overflow this child gives back (0 = rigid, the
+-- Flutter default). Weighted by the child's natural main size, as in CSS.
+task flex_child_set_shrink(t: LayoutTree, id: int, shrink: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fc_shrink[i] = shrink
+    mark_parent_data(t, id)
+}
+
+task wrap_set_spacing(t: LayoutTree, id: int, spacing: num, run_spacing: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fx_gap[i] = spacing
+    wr_run_spacing[i] = run_spacing
+    mark_idx(i)
+}
+
+-- Wrap alignment within a run (MAIN_*), run alignment (MAIN_*) and the
+-- cross alignment of children inside a run (CROSS_START/CENTER/END).
+task wrap_set_align(t: LayoutTree, id: int, alignment: int, run_alignment: int, cross: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    fx_main_align[i] = alignment
+    wr_run_align[i] = run_alignment
+    fx_cross_align[i] = cross
+    mark_idx(i)
+}
+
+-- Positioned fields of a Stack child. Each setter turns one Option on.
+task pos_set(t: LayoutTree, id: int, bit: int, v: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    ps_mask[i] = ps_mask[i] | bit
+    if bit == POS_LEFT { ps_l[i] = v }
+    if bit == POS_TOP { ps_t[i] = v }
+    if bit == POS_RIGHT { ps_r[i] = v }
+    if bit == POS_BOTTOM { ps_b[i] = v }
+    if bit == POS_WIDTH { ps_w[i] = v }
+    if bit == POS_HEIGHT { ps_h[i] = v }
+    mark_parent_data(t, id)
+}
+
+task positioned_left(t: LayoutTree, id: int, v: num) -> void {
+    pos_set(t, id, POS_LEFT, v)
+}
+
+task positioned_top(t: LayoutTree, id: int, v: num) -> void {
+    pos_set(t, id, POS_TOP, v)
+}
+
+task positioned_right(t: LayoutTree, id: int, v: num) -> void {
+    pos_set(t, id, POS_RIGHT, v)
+}
+
+task positioned_bottom(t: LayoutTree, id: int, v: num) -> void {
+    pos_set(t, id, POS_BOTTOM, v)
+}
+
+task positioned_width(t: LayoutTree, id: int, v: num) -> void {
+    pos_set(t, id, POS_WIDTH, v)
+}
+
+task positioned_height(t: LayoutTree, id: int, v: num) -> void {
+    pos_set(t, id, POS_HEIGHT, v)
+}
+
+task positioned_clear(t: LayoutTree, id: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    ps_mask[handle_index(id)] = 0
+    mark_parent_data(t, id)
+}
+
+task node_is_positioned(t: LayoutTree, id: int) -> bool {
+    if not slot_contains(t.slots, id) { give back false }
+    give back ps_mask[handle_index(id)] != 0
+}
+
+-- TextLeaf content. Bumps the text revision (invalidates the measure cache).
+task text_set(t: LayoutTree, id: int, s: word) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    tx_text[i] = s
+    tx_rev[i] = tx_rev[i] + 1
+    mark_idx(i)
+}
+
+task text_get(t: LayoutTree, id: int) -> word {
+    if not slot_contains(t.slots, id) { give back "" }
+    give back tx_text[handle_index(id)]
+}
+
+-- Style for the fixed-advance test measurer: advance per character, line
+-- height and ascent (baseline distance from the line top), in dp.
+task text_set_metrics(t: LayoutTree, id: int, advance: num, line_height: num, ascent: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    tx_adv[i] = advance
+    tx_line_h[i] = line_height
+    tx_ascent[i] = ascent
+    tx_rev[i] = tx_rev[i] + 1
+    mark_idx(i)
+}
+
+task text_set_max_lines(t: LayoutTree, id: int, n: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    tx_max_lines[i] = n
+    tx_rev[i] = tx_rev[i] + 1
+    mark_idx(i)
+}
+
+task text_set_measurer(t: LayoutTree, id: int, m: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    tx_measurer[i] = m
+    tx_rev[i] = tx_rev[i] + 1
+    mark_idx(i)
+}
+
+task text_measure_count(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back -1 }
+    give back tx_measure_count[handle_index(id)]
+}
+
+task text_line_count(t: LayoutTree, id: int) -> int {
+    if not slot_contains(t.slots, id) { give back 0 }
+    give back tx_c_lines[handle_index(id)]
+}
+
+task scroll_set_axis(t: LayoutTree, id: int, axis: int) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    sc_axis[i] = axis
+    mark_idx(i)
+}
+
+-- fill_viewport: content is at least as large as the viewport on the scroll axis.
+task scroll_set_fill_viewport(t: LayoutTree, id: int, fill: bool) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    if fill { sc_fill[i] = 1 } else { sc_fill[i] = 0 }
+    mark_idx(i)
+}
+
+task scroll_content_w(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back sc_cw[handle_index(id)]
+}
+
+task scroll_content_h(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back sc_ch[handle_index(id)]
+}
+
+task scroll_offset_x(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back sc_x[handle_index(id)]
+}
+
+task scroll_offset_y(t: LayoutTree, id: int) -> num {
+    if not slot_contains(t.slots, id) { give back 0.0 }
+    give back sc_y[handle_index(id)]
+}
+
+-- ------------------------------------------------------------ constructors
+
+task box_new(t: LayoutTree) -> int {
+    give back node_new(t, KIND_BOX)
+}
+
+task flex_new(t: LayoutTree, dir: int) -> int {
+    pilot id = node_new(t, KIND_FLEX)
+    fx_dir[handle_index(id)] = dir
+    give back id
+}
+
+task row_new(t: LayoutTree) -> int {
+    give back flex_new(t, AXIS_H)
+}
+
+task column_new(t: LayoutTree) -> int {
+    give back flex_new(t, AXIS_V)
+}
+
+task stack_new(t: LayoutTree) -> int {
+    give back node_new(t, KIND_STACK)
+}
+
+task wrap_new(t: LayoutTree, dir: int) -> int {
+    pilot id = node_new(t, KIND_WRAP)
+    fx_dir[handle_index(id)] = dir
+    give back id
+}
+
+task text_new(t: LayoutTree, s: word) -> int {
+    pilot id = node_new(t, KIND_TEXT)
+    tx_text[handle_index(id)] = s
+    give back id
+}
+
+task scroll_new(t: LayoutTree, axis: int) -> int {
+    pilot id = node_new(t, KIND_SCROLL)
+    sc_axis[handle_index(id)] = axis
+    give back id
+}
+
+-- Create a node and append it in one step (returns the new id).
+task add_box(t: LayoutTree, parent: int) -> int {
+    pilot id = box_new(t)
+    append_child(t, parent, id)
+    give back id
+}
+
+task add_sized(t: LayoutTree, parent: int, w: num, h: num) -> int {
+    pilot id = box_new(t)
+    box_set_size(t, id, w, h)
+    append_child(t, parent, id)
+    give back id
+}
+
+task add_text(t: LayoutTree, parent: int, s: word) -> int {
+    pilot id = text_new(t, s)
+    append_child(t, parent, id)
+    give back id
+}

@@ -1,0 +1,15 @@
+use std::test::{test_assert, test_assert_int}
+use self::tree::{LayoutTree, layout_tree_new, box_new, row_new, add_sized, add_text, box_set_size, append_child}
+use self::layout::{layout_root}
+use self::dump::{dump_ascii}
+task main() {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    add_sized(t, row, 50.0, 30.0)
+    add_text(t, row, "hello world")
+    layout_root(t, root, 400.0, 300.0)
+    say dump_ascii(t, root)
+    test_assert("ok", true)
+}

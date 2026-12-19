@@ -1,0 +1,101 @@
+-- photon_layout::measure: the TextMeasurer seam (docs/04 §5.5, docs/08 §4).
+--
+-- The spec's `TextMeasurer` trait needs trait objects; FREAK 0.16.1 has no
+-- trait objects, closures or calls through task values. The seam is a
+-- measurer id per TextLeaf plus one dispatch task, text_measure_dispatch():
+-- each measurer is a branch. photon_type (a lower layer, BIBLE §2) will add
+-- its paragraph shaper as another id/branch here; layout code never changes.
+--
+-- Every measurer answers through m_w / m_h / m_lines (read with the
+-- getters) so the hot path allocates nothing.
+--
+-- MEASURER_FIXED (the deterministic test measurer): every character
+-- (UTF-8 code point) advances `advance` dp; words are separated by spaces;
+-- greedy wrap at max_w (a word wider than the line overflows on its own
+-- line, never split); '\n' forces a break; each line is `line_height` tall;
+-- the empty text is one empty line. A space between two words on one line
+-- costs one advance; spaces at a wrap point are dropped. max_lines > 0
+-- truncates (width counts only the kept lines).
+
+use self::tree::{MEASURER_FIXED}
+
+pilot mut m_w: num = 0.0
+pilot mut m_h: num = 0.0
+pilot mut m_lines: int = 0
+
+task measured_w() -> num {
+    give back m_w
+}
+
+task measured_h() -> num {
+    give back m_h
+}
+
+task measured_lines() -> int {
+    give back m_lines
+}
+
+-- Tolerance for "fits on this line" so 3 x 8.1 compares sanely.
+fixed pilot MEASURE_EPS: num = 0.0001
+
+task measure_fixed(s: word, advance: num, line_height: num, max_w: num, max_lines: int) -> void {
+    pilot n = s.length()
+    pilot mut lines = 0
+    pilot mut widest = 0.0
+    pilot mut line_w = 0.0
+    pilot mut line_has = false
+    pilot mut wc = 0
+    pilot mut i = 0
+    -- Walk one past the end so the final word/line is flushed by the same code.
+    repeat while i <= n {
+        pilot mut b = 10
+        if i < n { b = s.byte_at(i) }
+        if b == 32 or b == 10 {
+            if wc > 0 {
+                pilot ww = wc.to_num() * advance
+                if line_has {
+                    if line_w + advance + ww <= max_w + MEASURE_EPS {
+                        line_w = line_w + advance + ww
+                    } else {
+                        if max_lines <= 0 or lines < max_lines {
+                            if line_w > widest { widest = line_w }
+                        }
+                        lines += 1
+                        line_w = ww
+                    }
+                } else {
+                    line_w = ww
+                    line_has = true
+                }
+                wc = 0
+            }
+            if b == 10 {
+                -- end of a hard line (or of the text)
+                if max_lines <= 0 or lines < max_lines {
+                    if line_w > widest { widest = line_w }
+                }
+                lines += 1
+                line_w = 0.0
+                line_has = false
+            }
+        } else {
+            if (b & 192) != 128 { wc += 1 }
+        }
+        i += 1
+    }
+    if max_lines > 0 and lines > max_lines { lines = max_lines }
+    m_w = widest
+    m_h = lines.to_num() * line_height
+    m_lines = lines
+}
+
+-- Dispatch on the measurer id. Unknown ids measure as empty (0 x 0, 0 lines).
+task text_measure_dispatch(measurer: int, s: word, advance: num, line_height: num, max_w: num, max_lines: int) -> void {
+    if measurer == MEASURER_FIXED {
+        measure_fixed(s, advance, line_height, max_w, max_lines)
+        give back
+    }
+    m_w = 0.0
+    m_h = 0.0
+    m_lines = 0
+}

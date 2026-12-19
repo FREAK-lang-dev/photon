@@ -1,0 +1,49 @@
+-- photon_layout::fmt: deterministic number text for dump_ascii (docs/04 §6).
+--
+-- FREAK's own num -> word conversion picks its digits itself; snapshot dumps
+-- need a fixed format, so these round half away from zero to one decimal.
+
+use photon_core::{f_infinity}
+
+-- Round to tenths, as an int count of tenths (half away from zero).
+task fmt_tenths(v: num) -> int {
+    if v < 0.0 { give back 0 - math::floor((0.0 - v) * 10.0 + 0.5).to_int() }
+    give back math::floor(v * 10.0 + 0.5).to_int()
+}
+
+task fmt_special(v: num) -> word {
+    if v != v { give back "nan" }
+    pilot inf = f_infinity()
+    if v == inf { give back "inf" }
+    if v == 0.0 - inf { give back "-inf" }
+    give back ""
+}
+
+-- Always one decimal: 1280.0, 74.5, -3.0. Negative zero prints as 0.0.
+task fmt_1dp(v: num) -> word {
+    pilot sp = fmt_special(v)
+    if sp.length() > 0 { give back sp }
+    pilot t = fmt_tenths(v)
+    pilot mut a = t
+    pilot mut sign = ""
+    if t < 0 {
+        a = 0 - t
+        sign = "-"
+    }
+    give back sign + (a / 10).to_word() + "." + (a % 10).to_word()
+}
+
+-- Integral values without decimals (1280, 0, inf), otherwise one decimal.
+task fmt_compact(v: num) -> word {
+    pilot sp = fmt_special(v)
+    if sp.length() > 0 { give back sp }
+    pilot t = fmt_tenths(v)
+    pilot mut a = t
+    pilot mut sign = ""
+    if t < 0 {
+        a = 0 - t
+        sign = "-"
+    }
+    if a % 10 == 0 { give back sign + (a / 10).to_word() }
+    give back sign + (a / 10).to_word() + "." + (a % 10).to_word()
+}
