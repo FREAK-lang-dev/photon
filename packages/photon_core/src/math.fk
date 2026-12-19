@@ -1,0 +1,431 @@
+-- photon_core::math: geometry primitives (docs/08 §1.2).
+--
+-- Coordinates are logical pixels (dp), origin top-left, +X right, +Y down
+-- (BIBLE §4). Every field is a `num`; ABI encoders round to f32 on the way out.
+-- Shapes are references in FREAK, so every operation here returns a NEW shape
+-- and never edits its inputs.
+
+shape Vec2 {
+    x: num
+    y: num
+}
+
+shape Vec4 {
+    x: num
+    y: num
+    z: num
+    w: num
+}
+
+shape Size {
+    w: num
+    h: num
+}
+
+shape SizeU32 {
+    w: int
+    h: int
+}
+
+shape Point {
+    x: num
+    y: num
+}
+
+shape Rect {
+    x: num
+    y: num
+    w: num
+    h: num
+}
+
+shape RectU32 {
+    x: int
+    y: int
+    w: int
+    h: int
+}
+
+shape EdgeInsets {
+    top: num
+    right: num
+    bottom: num
+    left: num
+}
+
+shape CornerRadii {
+    tl: num
+    tr: num
+    br: num
+    bl: num
+}
+
+shape BoxConstraints {
+    min_w: num
+    max_w: num
+    min_h: num
+    max_h: num
+}
+
+-- 2D affine transform, column-vector convention:
+--   | a c tx |   | x |
+--   | b d ty | * | y |
+--   | 0 0 1  |   | 1 |
+shape Mat3 {
+    a: num
+    b: num
+    c: num
+    d: num
+    tx: num
+    ty: num
+}
+
+-- ---------------------------------------------------------------- scalars
+-- `min`/`max` are FREAK keywords, hence the f-prefixed names.
+
+task fmin(a: num, b: num) -> num {
+    if a < b { give back a }
+    give back b
+}
+
+task fmax(a: num, b: num) -> num {
+    if a > b { give back a }
+    give back b
+}
+
+task fclamp(v: num, lo: num, hi: num) -> num {
+    if v < lo { give back lo }
+    if v > hi { give back hi }
+    give back v
+}
+
+task fabs(v: num) -> num {
+    if v < 0.0 { give back 0.0 - v }
+    give back v
+}
+
+task flerp(a: num, b: num, t: num) -> num {
+    give back a + (b - a) * t
+}
+
+-- NaN never equals itself; layout sanitizes NaN inputs to 0 (doc 07 §6.2).
+task fsane(v: num) -> num {
+    if v != v { give back 0.0 }
+    give back v
+}
+
+-- The largest finite binary64 stand-in for "unbounded" (FREAK has no
+-- exponent literals; 1.0/0.0 is +inf).
+task f_infinity() -> num {
+    pilot zero = 0.0
+    give back 1.0 / zero
+}
+
+task f_is_finite(v: num) -> bool {
+    if v != v { give back false }
+    pilot inf = f_infinity()
+    give back v != inf and v != (0.0 - inf)
+}
+
+-- Snap a logical coordinate to the physical pixel grid (BIBLE §4.3).
+task snap_dp(v: num, scale: num) -> num {
+    if scale <= 0.0 { give back v }
+    give back math::floor(v * scale + 0.5) / scale
+}
+
+-- dp -> px (BIBLE §4.2): round(dp * scale).
+task dp_to_px(v: num, scale: num) -> int {
+    give back math::floor(v * scale + 0.5).to_int()
+}
+
+-- ---------------------------------------------------------------- Vec2 / Point
+
+task vec2(x: num, y: num) -> Vec2 {
+    give back Vec2 { x: x, y: y }
+}
+
+task vec4(x: num, y: num, z: num, w: num) -> Vec4 {
+    give back Vec4 { x: x, y: y, z: z, w: w }
+}
+
+task point(x: num, y: num) -> Point {
+    give back Point { x: x, y: y }
+}
+
+task v2_add(a: Vec2, b: Vec2) -> Vec2 {
+    give back Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+task v2_sub(a: Vec2, b: Vec2) -> Vec2 {
+    give back Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+task v2_scale(a: Vec2, s: num) -> Vec2 {
+    give back Vec2 { x: a.x * s, y: a.y * s }
+}
+
+task v2_dot(a: Vec2, b: Vec2) -> num {
+    give back a.x * b.x + a.y * b.y
+}
+
+task v2_length(a: Vec2) -> num {
+    give back math::sqrt(a.x * a.x + a.y * a.y)
+}
+
+task v2_lerp(a: Vec2, b: Vec2, t: num) -> Vec2 {
+    give back Vec2 { x: flerp(a.x, b.x, t), y: flerp(a.y, b.y, t) }
+}
+
+task point_offset(p: Point, dx: num, dy: num) -> Point {
+    give back Point { x: p.x + dx, y: p.y + dy }
+}
+
+-- ---------------------------------------------------------------- Size
+
+task size(w: num, h: num) -> Size {
+    give back Size { w: w, h: h }
+}
+
+task size_is_empty(s: Size) -> bool {
+    give back not (s.w > 0.0) or not (s.h > 0.0)
+}
+
+task size_u32(w: int, h: int) -> SizeU32 {
+    give back SizeU32 { w: w, h: h }
+}
+
+-- ---------------------------------------------------------------- Rect
+
+task rect(x: num, y: num, w: num, h: num) -> Rect {
+    give back Rect { x: x, y: y, w: w, h: h }
+}
+
+task rect_from_ltrb(l: num, t: num, r: num, b: num) -> Rect {
+    give back Rect { x: l, y: t, w: r - l, h: b - t }
+}
+
+task rect_zero() -> Rect {
+    give back Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+task rect_right(r: Rect) -> num {
+    give back r.x + r.w
+}
+
+task rect_bottom(r: Rect) -> num {
+    give back r.y + r.h
+}
+
+task rect_center(r: Rect) -> Point {
+    give back Point { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }
+}
+
+-- Empty = no area. Also true for NaN sizes (NaN > 0 is false).
+task rect_is_empty(r: Rect) -> bool {
+    give back not (r.w > 0.0) or not (r.h > 0.0)
+}
+
+task rect_eq(a: Rect, b: Rect) -> bool {
+    give back a.x == b.x and a.y == b.y and a.w == b.w and a.h == b.h
+}
+
+-- Half-open containment: [x, x+w) x [y, y+h), so edge-sharing rects never
+-- both claim a point (hit-testing relies on this).
+task rect_contains(r: Rect, p: Point) -> bool {
+    give back p.x >= r.x and p.y >= r.y and p.x < r.x + r.w and p.y < r.y + r.h
+}
+
+task rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    if rect_is_empty(inner) { give back true }
+    give back inner.x >= outer.x and inner.y >= outer.y and rect_right(inner) <= rect_right(outer) and rect_bottom(inner) <= rect_bottom(outer)
+}
+
+task rect_intersects(a: Rect, b: Rect) -> bool {
+    if rect_is_empty(a) or rect_is_empty(b) { give back false }
+    give back a.x < rect_right(b) and b.x < rect_right(a) and a.y < rect_bottom(b) and b.y < rect_bottom(a)
+}
+
+-- Overlap of a and b. No overlap gives a zero-size rect at the clamped
+-- corner (w = h = 0), never negative sizes.
+task rect_intersect(a: Rect, b: Rect) -> Rect {
+    pilot l = fmax(a.x, b.x)
+    pilot t = fmax(a.y, b.y)
+    pilot r = fmin(rect_right(a), rect_right(b))
+    pilot bt = fmin(rect_bottom(a), rect_bottom(b))
+    if r <= l or bt <= t {
+        give back Rect { x: l, y: t, w: 0.0, h: 0.0 }
+    }
+    give back Rect { x: l, y: t, w: r - l, h: bt - t }
+}
+
+-- Smallest rect covering both. Empty inputs are ignored; two empties give
+-- a zero rect.
+task rect_union(a: Rect, b: Rect) -> Rect {
+    if rect_is_empty(a) and rect_is_empty(b) { give back rect_zero() }
+    if rect_is_empty(a) { give back rect(b.x, b.y, b.w, b.h) }
+    if rect_is_empty(b) { give back rect(a.x, a.y, a.w, a.h) }
+    pilot l = fmin(a.x, b.x)
+    pilot t = fmin(a.y, b.y)
+    pilot r = fmax(rect_right(a), rect_right(b))
+    pilot bt = fmax(rect_bottom(a), rect_bottom(b))
+    give back Rect { x: l, y: t, w: r - l, h: bt - t }
+}
+
+task rect_translate(r: Rect, dx: num, dy: num) -> Rect {
+    give back Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+-- Grow outwards by insets (negative insets shrink). Sizes clamp at 0.
+task rect_inflate(r: Rect, e: EdgeInsets) -> Rect {
+    give back Rect { x: r.x - e.left, y: r.y - e.top, w: fmax(0.0, r.w + e.left + e.right), h: fmax(0.0, r.h + e.top + e.bottom) }
+}
+
+-- Shrink inwards by insets (padding). Sizes clamp at 0.
+task rect_deflate(r: Rect, e: EdgeInsets) -> Rect {
+    give back Rect { x: r.x + e.left, y: r.y + e.top, w: fmax(0.0, r.w - e.left - e.right), h: fmax(0.0, r.h - e.top - e.bottom) }
+}
+
+-- Scale a dp rect to px and round outwards so it covers every touched pixel.
+task rect_to_px_out(r: Rect, scale: num) -> RectU32 {
+    pilot l = math::floor(r.x * scale)
+    pilot t = math::floor(r.y * scale)
+    pilot rr = math::ceil(rect_right(r) * scale)
+    pilot bb = math::ceil(rect_bottom(r) * scale)
+    pilot xi = fmax(0.0, l).to_int()
+    pilot yi = fmax(0.0, t).to_int()
+    pilot ri = fmax(0.0, rr).to_int()
+    pilot bi = fmax(0.0, bb).to_int()
+    pilot mut w = ri - xi
+    pilot mut h = bi - yi
+    if w < 0 { w = 0 }
+    if h < 0 { h = 0 }
+    give back RectU32 { x: xi, y: yi, w: w, h: h }
+}
+
+task rect_u32(x: int, y: int, w: int, h: int) -> RectU32 {
+    give back RectU32 { x: x, y: y, w: w, h: h }
+}
+
+-- ---------------------------------------------------------------- EdgeInsets
+
+task insets(top: num, right: num, bottom: num, left: num) -> EdgeInsets {
+    give back EdgeInsets { top: top, right: right, bottom: bottom, left: left }
+}
+
+task insets_all(v: num) -> EdgeInsets {
+    give back EdgeInsets { top: v, right: v, bottom: v, left: v }
+}
+
+task insets_symmetric(horizontal: num, vertical: num) -> EdgeInsets {
+    give back EdgeInsets { top: vertical, right: horizontal, bottom: vertical, left: horizontal }
+}
+
+task insets_horizontal(e: EdgeInsets) -> num {
+    give back e.left + e.right
+}
+
+task insets_vertical(e: EdgeInsets) -> num {
+    give back e.top + e.bottom
+}
+
+-- NaN sides become 0 (doc 07 §6.2 torture rule).
+task insets_sanitized(e: EdgeInsets) -> EdgeInsets {
+    give back EdgeInsets { top: fsane(e.top), right: fsane(e.right), bottom: fsane(e.bottom), left: fsane(e.left) }
+}
+
+-- ---------------------------------------------------------------- CornerRadii
+
+task radii(tl: num, tr: num, br: num, bl: num) -> CornerRadii {
+    give back CornerRadii { tl: tl, tr: tr, br: br, bl: bl }
+}
+
+task radii_all(v: num) -> CornerRadii {
+    give back CornerRadii { tl: v, tr: v, br: v, bl: v }
+}
+
+-- CSS-style overlap fix: if adjacent radii exceed a side, scale all four
+-- by the same factor so the SDF stays a valid rounded rect. Negative radii
+-- clamp to 0.
+task radii_fit(cr: CornerRadii, w: num, h: num) -> CornerRadii {
+    pilot tl = fmax(0.0, fsane(cr.tl))
+    pilot tr = fmax(0.0, fsane(cr.tr))
+    pilot br = fmax(0.0, fsane(cr.br))
+    pilot bl = fmax(0.0, fsane(cr.bl))
+    pilot mut f = 1.0
+    if tl + tr > 0.0 { f = fmin(f, fmax(0.0, w) / (tl + tr)) }
+    if bl + br > 0.0 { f = fmin(f, fmax(0.0, w) / (bl + br)) }
+    if tl + bl > 0.0 { f = fmin(f, fmax(0.0, h) / (tl + bl)) }
+    if tr + br > 0.0 { f = fmin(f, fmax(0.0, h) / (tr + br)) }
+    give back CornerRadii { tl: tl * f, tr: tr * f, br: br * f, bl: bl * f }
+}
+
+-- ---------------------------------------------------------------- Mat3
+
+task mat3_identity() -> Mat3 {
+    give back Mat3 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+}
+
+task mat3_translate(dx: num, dy: num) -> Mat3 {
+    give back Mat3 { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: dx, ty: dy }
+}
+
+task mat3_scale(sx: num, sy: num) -> Mat3 {
+    give back Mat3 { a: sx, b: 0.0, c: 0.0, d: sy, tx: 0.0, ty: 0.0 }
+}
+
+-- Rotation by `radians`; with +Y down this turns clockwise on screen.
+task mat3_rotate(radians: num) -> Mat3 {
+    pilot cs = math::cos(radians)
+    pilot sn = math::sin(radians)
+    give back Mat3 { a: cs, b: sn, c: 0.0 - sn, d: cs, tx: 0.0, ty: 0.0 }
+}
+
+-- m * n: apply n first, then m.
+task mat3_mul(m: Mat3, n: Mat3) -> Mat3 {
+    give back Mat3 {
+        a: m.a * n.a + m.c * n.b,
+        b: m.b * n.a + m.d * n.b,
+        c: m.a * n.c + m.c * n.d,
+        d: m.b * n.c + m.d * n.d,
+        tx: m.a * n.tx + m.c * n.ty + m.tx,
+        ty: m.b * n.tx + m.d * n.ty + m.ty
+    }
+}
+
+task mat3_apply(m: Mat3, p: Point) -> Point {
+    give back Point { x: m.a * p.x + m.c * p.y + m.tx, y: m.b * p.x + m.d * p.y + m.ty }
+}
+
+task mat3_det(m: Mat3) -> num {
+    give back m.a * m.d - m.b * m.c
+}
+
+task mat3_is_invertible(m: Mat3) -> bool {
+    pilot det = mat3_det(m)
+    give back det != 0.0 and f_is_finite(det)
+}
+
+-- Inverse; a singular matrix gives the identity (check mat3_is_invertible first).
+task mat3_invert(m: Mat3) -> Mat3 {
+    pilot det = mat3_det(m)
+    if det == 0.0 or not f_is_finite(det) { give back mat3_identity() }
+    pilot inv = 1.0 / det
+    pilot a = m.d * inv
+    pilot b = 0.0 - m.b * inv
+    pilot c = 0.0 - m.c * inv
+    pilot d = m.a * inv
+    give back Mat3 { a: a, b: b, c: c, d: d, tx: 0.0 - (a * m.tx + c * m.ty), ty: 0.0 - (b * m.tx + d * m.ty) }
+}
+
+-- Axis-aligned bounds of a transformed rect.
+task mat3_apply_rect(m: Mat3, r: Rect) -> Rect {
+    pilot p0 = mat3_apply(m, Point { x: r.x, y: r.y })
+    pilot p1 = mat3_apply(m, Point { x: r.x + r.w, y: r.y })
+    pilot p2 = mat3_apply(m, Point { x: r.x, y: r.y + r.h })
+    pilot p3 = mat3_apply(m, Point { x: r.x + r.w, y: r.y + r.h })
+    pilot l = fmin(fmin(p0.x, p1.x), fmin(p2.x, p3.x))
+    pilot t = fmin(fmin(p0.y, p1.y), fmin(p2.y, p3.y))
+    pilot rr = fmax(fmax(p0.x, p1.x), fmax(p2.x, p3.x))
+    pilot bb = fmax(fmax(p0.y, p1.y), fmax(p2.y, p3.y))
+    give back Rect { x: l, y: t, w: rr - l, h: bb - t }
+}
