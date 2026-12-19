@@ -1,0 +1,194 @@
+-- photon_core::color: sRGB colours, packed ColorU32, premultiplied alpha.
+--
+-- Packed layout (docs/08 §1.2, matches GLSL unpackUnorm4x8):
+--   bits  0..7  R   bits  8..15 G   bits 16..23 B   bits 24..31 A
+-- so the little-endian bytes in memory are R, G, B, A.
+-- User-facing hex is written 0xRRGGBBAA / "#RRGGBBAA" (CSS order) and is
+-- converted by color_from_hex_rgba / color_parse_hex.
+-- Colours are straight (not premultiplied) unless a name says `premul`
+-- (BIBLE §4.4: the vertex shader premultiplies; CPU paths use these helpers).
+
+use self::math::{fclamp, flerp}
+
+shape Color {
+    r: num
+    g: num
+    b: num
+    a: num
+}
+
+fixed pilot COLOR_TRANSPARENT: int = 0
+fixed pilot COLOR_BLACK: int = 4278190080  -- rgba8(0, 0, 0, 255)
+fixed pilot COLOR_WHITE: int = 4294967295  -- rgba8(255, 255, 255, 255)
+-- color_parse_hex's "not a colour" answer; every real colour is 0..2^32-1.
+fixed pilot COLOR_INVALID: int = -1
+
+task rgba8(r: int, g: int, b: int, a: int) -> int {
+    give back (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | ((a & 255) << 24)
+}
+
+task c32_r(c: int) -> int {
+    give back c & 255
+}
+
+task c32_g(c: int) -> int {
+    give back (c >> 8) & 255
+}
+
+task c32_b(c: int) -> int {
+    give back (c >> 16) & 255
+}
+
+task c32_a(c: int) -> int {
+    give back (c >> 24) & 255
+}
+
+-- 0xRRGGBBAA (CSS order) -> packed.
+task color_from_hex_rgba(hex: int) -> int {
+    give back rgba8((hex >> 24) & 255, (hex >> 16) & 255, (hex >> 8) & 255, hex & 255)
+}
+
+-- packed -> 0xRRGGBBAA (CSS order).
+task color_to_hex_rgba(c: int) -> int {
+    give back (c32_r(c) << 24) | (c32_g(c) << 16) | (c32_b(c) << 8) | c32_a(c)
+}
+
+task color(r: num, g: num, b: num, a: num) -> Color {
+    give back Color { r: r, g: g, b: b, a: a }
+}
+
+-- 0..1 channel -> 0..255 byte, rounded, clamped.
+task unit_to_byte(v: num) -> int {
+    pilot c = fclamp(v, 0.0, 1.0)
+    give back math::floor(c * 255.0 + 0.5).to_int()
+}
+
+task color_to_u32(c: Color) -> int {
+    give back rgba8(unit_to_byte(c.r), unit_to_byte(c.g), unit_to_byte(c.b), unit_to_byte(c.a))
+}
+
+task color_from_u32(c: int) -> Color {
+    give back Color { r: c32_r(c).to_num() / 255.0, g: c32_g(c).to_num() / 255.0, b: c32_b(c).to_num() / 255.0, a: c32_a(c).to_num() / 255.0 }
+}
+
+-- (x * y + 127) / 255 rounded exactly: the classic exact divide-by-255.
+task mul_div255(x: int, y: int) -> int {
+    pilot t = x * y + 128
+    give back (t + (t >> 8)) >> 8
+}
+
+-- Straight -> premultiplied, 8-bit: rgb' = round(rgb * a / 255).
+task color_premul_u32(c: int) -> int {
+    pilot a = c32_a(c)
+    if a == 255 { give back c }
+    give back rgba8(mul_div255(c32_r(c), a), mul_div255(c32_g(c), a), mul_div255(c32_b(c), a), a)
+}
+
+-- Premultiplied -> straight, 8-bit: rgb = round(rgb' * 255 / a). a == 0
+-- gives transparent black (the colour is unrecoverable).
+task color_unpremul_u32(c: int) -> int {
+    pilot a = c32_a(c)
+    if a == 255 { give back c }
+    if a == 0 { give back 0 }
+    pilot half = a / 2
+    pilot mut r = (c32_r(c) * 255 + half) / a
+    pilot mut g = (c32_g(c) * 255 + half) / a
+    pilot mut b = (c32_b(c) * 255 + half) / a
+    if r > 255 { r = 255 }
+    if g > 255 { g = 255 }
+    if b > 255 { b = 255 }
+    give back rgba8(r, g, b, a)
+}
+
+task color_premul(c: Color) -> Color {
+    give back Color { r: c.r * c.a, g: c.g * c.a, b: c.b * c.a, a: c.a }
+}
+
+task color_unpremul(c: Color) -> Color {
+    if c.a <= 0.0 { give back Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+    give back Color { r: c.r / c.a, g: c.g / c.a, b: c.b / c.a, a: c.a }
+}
+
+-- Per-channel sRGB lerp of straight colours (what CSS/Figma gradients do).
+task color_lerp(a: Color, b: Color, t: num) -> Color {
+    give back Color { r: flerp(a.r, b.r, t), g: flerp(a.g, b.g, t), b: flerp(a.b, b.b, t), a: flerp(a.a, b.a, t) }
+}
+
+-- Lerp in premultiplied space, then back to straight: no dark fringe when
+-- one end is transparent (the reason BIBLE §4.4 premultiplies before interpolation).
+task color_lerp_premul(a: Color, b: Color, t: num) -> Color {
+    give back color_unpremul(color_lerp(color_premul(a), color_premul(b), t))
+}
+
+task color_lerp_u32(a: int, b: int, t: num) -> int {
+    give back color_to_u32(color_lerp(color_from_u32(a), color_from_u32(b), t))
+}
+
+-- Source-over of premultiplied 8-bit colours (dst = src + dst * (1 - src.a)),
+-- the blend the GPU pipeline uses (ONE, ONE_MINUS_SRC_ALPHA).
+task color_over_premul_u32(src: int, dst: int) -> int {
+    pilot inv = 255 - c32_a(src)
+    pilot r = c32_r(src) + mul_div255(c32_r(dst), inv)
+    pilot g = c32_g(src) + mul_div255(c32_g(dst), inv)
+    pilot b = c32_b(src) + mul_div255(c32_b(dst), inv)
+    pilot a = c32_a(src) + mul_div255(c32_a(dst), inv)
+    give back rgba8(r, g, b, a)
+}
+
+task hex_digit(ch: int) -> int {
+    if ch >= 48 and ch <= 57 { give back ch - 48 }
+    if ch >= 97 and ch <= 102 { give back ch - 87 }
+    if ch >= 65 and ch <= 70 { give back ch - 55 }
+    give back -1
+}
+
+-- Parse "#RGB", "#RGBA", "#RRGGBB", "#RRGGBBAA", "0xRRGGBB", "0xRRGGBBAA"
+-- (also without the prefix). Missing alpha means opaque. Anything else
+-- gives COLOR_INVALID. Returns a packed ColorU32.
+task color_parse_hex(text: word) -> int {
+    pilot s = text.trim()
+    pilot n = s.length()
+    pilot mut start = 0
+    if n >= 1 and s.byte_at(0) == 35 {
+        start = 1
+    } else if n >= 2 and s.byte_at(0) == 48 and (s.byte_at(1) == 120 or s.byte_at(1) == 88) {
+        start = 2
+    }
+    pilot digits = n - start
+    if digits != 3 and digits != 4 and digits != 6 and digits != 8 { give back COLOR_INVALID }
+    pilot mut acc = 0
+    for each i in start..n {
+        pilot d = hex_digit(s.byte_at(i))
+        if d < 0 { give back COLOR_INVALID }
+        acc = (acc << 4) | d
+    }
+    if digits == 3 or digits == 4 {
+        -- Expand each nibble: #abc -> #aabbcc.
+        pilot mut full = 0
+        pilot mut k = digits - 1
+        repeat while k >= 0 {
+            pilot nib = (acc >> (k * 4)) & 15
+            full = (full << 8) | (nib * 17)
+            k -= 1
+        }
+        acc = full
+    }
+    if digits == 3 or digits == 6 {
+        acc = (acc << 8) | 255
+    }
+    give back color_from_hex_rgba(acc)
+}
+
+-- "#RRGGBBAA" text of a packed colour (lowercase).
+task color_hex_text(c: int) -> word {
+    pilot digits = "0123456789abcdef"
+    pilot v = color_to_hex_rgba(c)
+    pilot mut out = "#"
+    pilot mut k = 7
+    repeat while k >= 0 {
+        pilot nib = (v >> (k * 4)) & 15
+        out = out + digits.substring(nib, 1)
+        k -= 1
+    }
+    give back out
+}
