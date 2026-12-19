@@ -1,7 +1,7 @@
 -- Relayout boundaries and incremental flushing (docs/04 §4, Gate 1D).
 use std::test::{test_assert, test_assert_int}
 use photon_core::{handle_make}
-use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, stack_new, append_child, box_set_size, node_set_align, flex_set_gap, text_set, node_child_at, destroy_subtree, positioned_left, positioned_top, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, node_needs_layout, node_relayout_boundary, dirty_boundary_count, mark_needs_layout, node_width, node_height, node_y, text_measure_count}
+use self::tree::{LayoutTree, flex_set_cross_align, text_set_metrics, CROSS_BASELINE, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, stack_new, append_child, box_set_size, node_set_align, flex_set_gap, text_set, node_child_at, destroy_subtree, positioned_left, positioned_top, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, node_needs_layout, node_relayout_boundary, dirty_boundary_count, mark_needs_layout, node_width, node_height, node_y, text_measure_count}
 use self::layout::{layout_root, flush_layout}
 use self::dump::{layout_snapshot_matches}
 
@@ -209,7 +209,36 @@ task clean_frame_is_free() -> void {
     test_assert_int("measure cache: no re-measure for an unchanged text", 1, text_measure_count(t, handle_make(5, 1)))
 }
 
+-- A baseline-aligned Row reads its children's baselines. Card = fixed 100x40
+-- Box (a boundary: sized by parent) holding text "Ab" (ascent 12); next to
+-- it text "x" (ascent 12): both at y 0. Raising the card text's ascent to 24
+-- moves the card's baseline, so the Row must re-place "x" at 24 - 12 = 12
+-- even though the card itself is a boundary.
+task baseline_reaches_past_boundary() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 40.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot inner = add_text(t, card, "Ab")
+    pilot x = add_text(t, row, "x")
+    layout_root(t, root, 400.0, 100.0)
+    test_assert("card is a boundary", node_is_boundary(t, card))
+    test_assert("x at 0", node_y(t, x) == 0.0)
+    reset_layout_counts(t)
+    text_set_metrics(t, inner, 8.0, 30.0, 24.0)
+    test_assert_int("the row ran, not just the card", 1, flush_layout(t))
+    test_assert_int("row relaid out", 1, node_layout_count(t, row))
+    test_assert_int("root untouched", 0, node_layout_count(t, root))
+    test_assert("card stays at 0 (largest ascent)", node_y(t, card) == 0.0)
+    test_assert("x follows the new baseline", node_y(t, x) == 12.0)
+}
+
 task main() {
+    baseline_reaches_past_boundary()
     proof_fixed_card()
     climbs_to_root()
     ancestor_first()

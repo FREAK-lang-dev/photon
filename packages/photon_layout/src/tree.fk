@@ -32,6 +32,11 @@ fixed pilot FLAG_DIRTY_PAINT: int = 2
 fixed pilot FLAG_BOUNDARY: int = 4
 -- Set once the node has been laid out at least once (its cache is valid).
 fixed pilot FLAG_LAID_OUT: int = 8
+-- (16 = sized by parent, owned by photon_layout::layout)
+-- The parent read this node's baseline to place children (a baseline-aligned
+-- Row): a baseline change must re-run the parent even when this node is a
+-- relayout boundary (Flutter does the same through its baseline cache).
+fixed pilot FLAG_BASELINE_USED: int = 32
 
 -- Dimension kinds for Box width/height.
 fixed pilot DIM_AUTO: int = 0
@@ -116,6 +121,8 @@ pilot mut bl: List<num> = []
 pilot mut ow: List<num> = []
 pilot mut oh: List<num> = []
 pilot mut obl: List<num> = []
+-- column index of the child whose baseline this node reports (-1 = none/own)
+pilot mut bl_src: List<int> = []
 -- Box config (padding and margin apply to every kind)
 pilot mut cf_w_kind: List<int> = []
 pilot mut cf_w: List<num> = []
@@ -278,6 +285,8 @@ task layout_tree_new() -> LayoutTree {
     oh = en11
     pilot en12: List<num> = []
     obl = en12
+    pilot ei35: List<int> = []
+    bl_src = ei35
     pilot ei13: List<int> = []
     cf_w_kind = ei13
     pilot en13: List<num> = []
@@ -432,6 +441,7 @@ task cols_push_row() -> void {
     ow.push(0.0)
     oh.push(0.0)
     obl.push(-1.0)
+    bl_src.push(-1)
     cf_w_kind.push(0)
     cf_w.push(0.0)
     cf_h_kind.push(0)
@@ -521,6 +531,7 @@ task node_reset(i: int, id: int, kind: int) -> void {
     ow[i] = 0.0
     oh[i] = 0.0
     obl[i] = -1.0
+    bl_src[i] = -1
     cf_w_kind[i] = DIM_AUTO
     cf_w[i] = 0.0
     cf_h_kind[i] = DIM_AUTO
@@ -610,7 +621,7 @@ task mark_idx(i: int) -> void {
         pilot f = ln_flags[cur]
         if (f & FLAG_DIRTY_LAYOUT) != 0 { give back }
         ln_flags[cur] = f | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT
-        if (f & FLAG_BOUNDARY) != 0 {
+        if (f & FLAG_BOUNDARY) != 0 and (f & FLAG_BASELINE_USED) == 0 {
             dirty_q.push(ln_self[cur])
             give back
         }
@@ -668,7 +679,7 @@ task set_depth_subtree(i: int, d: int) -> void {
 -- A node that changes parent loses its boundary status and must be laid
 -- out again by its new parent (its old boundary reason may not hold there).
 task detach_reset(ci: int) -> void {
-    ln_flags[ci] = (ln_flags[ci] | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT) & (0 - 1 - FLAG_BOUNDARY)
+    ln_flags[ci] = (ln_flags[ci] | FLAG_DIRTY_LAYOUT | FLAG_DIRTY_PAINT) & (0 - 1 - FLAG_BOUNDARY - FLAG_BASELINE_USED)
 }
 
 task is_ancestor_or_self(anc: int, i: int) -> bool {

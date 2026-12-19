@@ -20,7 +20,7 @@
 --   or a ScrollViewport bounded on both axes).
 
 use photon_core::{f_infinity, handle_index, handle_gen, slot_contains, handle_text}
-use self::tree::{LayoutTree, NODE_NULL, IDX_MASK, KIND_BOX, KIND_FLEX, KIND_STACK, KIND_WRAP, KIND_TEXT, KIND_SCROLL, FLAG_DIRTY_LAYOUT, FLAG_DIRTY_PAINT, FLAG_BOUNDARY, FLAG_LAID_OUT, DIM_PX, DIM_PERCENT, AXIS_H, AXIS_V, AXIS_BOTH, MAIN_START, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_START, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MAX, FIT_TIGHT, POS_LEFT, POS_TOP, POS_RIGHT, POS_BOTTOM, POS_WIDTH, POS_HEIGHT, g_inf, ln_self, ln_parent, ln_first, ln_next, ln_count, ln_depth, ln_kind, ln_flags, ln_layout_count, lc_min_w, lc_max_w, lc_min_h, lc_max_h, lc_uses, sz_w, sz_h, off_x, off_y, bl, ow, oh, obl, cf_w_kind, cf_w, cf_h_kind, cf_h, cf_min_w, cf_max_w, cf_min_h, cf_max_h, cf_aspect, pad_t, pad_r, pad_b, pad_l, mar_t, mar_r, mar_b, mar_l, al_set, al_x, al_y, fx_dir, fx_main_align, fx_cross_align, fx_main_size, fx_gap, wr_run_spacing, wr_run_align, fc_grow, fc_shrink, fc_fit, wr_start, wr_rm, wr_rc, wr_rn, ps_mask, ps_l, ps_t, ps_r, ps_b, ps_w, ps_h, tx_text, tx_measurer, tx_adv, tx_line_h, tx_ascent, tx_max_lines, tx_rev, tx_c_rev, tx_c_maxw, tx_c_w, tx_c_h, tx_c_lines, tx_measure_count, sc_axis, sc_x, sc_y, sc_cw, sc_ch, sc_fill, dirty_q}
+use self::tree::{LayoutTree, NODE_NULL, IDX_MASK, KIND_BOX, KIND_FLEX, KIND_STACK, KIND_WRAP, KIND_TEXT, KIND_SCROLL, FLAG_DIRTY_LAYOUT, FLAG_DIRTY_PAINT, FLAG_BOUNDARY, FLAG_LAID_OUT, FLAG_BASELINE_USED, DIM_PX, DIM_PERCENT, AXIS_H, AXIS_V, AXIS_BOTH, MAIN_START, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_START, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MAX, FIT_TIGHT, POS_LEFT, POS_TOP, POS_RIGHT, POS_BOTTOM, POS_WIDTH, POS_HEIGHT, g_inf, ln_self, ln_parent, ln_first, ln_next, ln_count, ln_depth, ln_kind, ln_flags, ln_layout_count, lc_min_w, lc_max_w, lc_min_h, lc_max_h, lc_uses, sz_w, sz_h, off_x, off_y, bl, ow, oh, obl, bl_src, cf_w_kind, cf_w, cf_h_kind, cf_h, cf_min_w, cf_max_w, cf_min_h, cf_max_h, cf_aspect, pad_t, pad_r, pad_b, pad_l, mar_t, mar_r, mar_b, mar_l, al_set, al_x, al_y, fx_dir, fx_main_align, fx_cross_align, fx_main_size, fx_gap, wr_run_spacing, wr_run_align, fc_grow, fc_shrink, fc_fit, wr_start, wr_rm, wr_rc, wr_rn, ps_mask, ps_l, ps_t, ps_r, ps_b, ps_w, ps_h, tx_text, tx_measurer, tx_adv, tx_line_h, tx_ascent, tx_max_lines, tx_rev, tx_c_rev, tx_c_maxw, tx_c_w, tx_c_h, tx_c_lines, tx_measure_count, sc_axis, sc_x, sc_y, sc_cw, sc_ch, sc_fill, dirty_q}
 use self::measure::{text_measure_dispatch, measured_w, measured_h, measured_lines}
 
 -- Flag set when the last perform found the node sized by its parent.
@@ -145,6 +145,16 @@ task distribute(align: int, rem: num, n: int) -> void {
 task place(ci: int, x: num, y: num) -> void {
     off_x[ci] = x + mar_l[ci]
     off_y[ci] = y + mar_t[ci]
+}
+
+-- The parent depends on ci's baseline: flag ci and, down the chain, every
+-- node its baseline comes from.
+task baseline_used(ci: int) -> void {
+    pilot mut cur = ci
+    repeat while cur >= 0 {
+        ln_flags[cur] = ln_flags[cur] | FLAG_BASELINE_USED
+        cur = bl_src[cur]
+    }
 }
 
 -- Lay out a child inside its margin. Writes ow/oh/obl (what the parent sees).
@@ -406,15 +416,20 @@ task perform_box(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
     pilot inner_w = w - ph
     pilot inner_h = h - pv
     pilot mut base = -1.0
+    pilot mut src = -1
     c = ln_first[i]
     repeat while c != 0 {
         pilot ci = c & IDX_MASK
         pilot y = pt + (inner_h - oh[ci]) * fy
         place(ci, pl + (inner_w - ow[ci]) * fx, y)
-        if base < 0.0 and obl[ci] >= 0.0 { base = y + obl[ci] }
+        if base < 0.0 and obl[ci] >= 0.0 {
+            base = y + obl[ci]
+            src = ci
+        }
         c = ln_next[ci]
     }
     bl[i] = base
+    bl_src[i] = src
     g_sbp = sbp
 }
 
@@ -522,6 +537,7 @@ task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
         if horiz { cr = oh[ci] }
         if cr > max_cross { max_cross = cr }
         if ca == CROSS_BASELINE {
+            baseline_used(ci)
             pilot mut a = oh[ci]
             if obl[ci] >= 0.0 { a = obl[ci] }
             if a > max_above { max_above = a }
@@ -539,6 +555,7 @@ task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
     pilot between = g_between
     pilot mut cursor = g_lead
     pilot mut base = -1.0
+    pilot mut src = -1
     c = ln_first[i]
     repeat while c != 0 {
         pilot ci = c & IDX_MASK
@@ -562,17 +579,24 @@ task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
             place(ci, cursor, cp)
             if obl[ci] >= 0.0 {
                 pilot cb = cp + obl[ci]
-                if base < 0.0 or cb < base { base = cb }
+                if base < 0.0 or cb < base {
+                    base = cb
+                    src = ci
+                }
             }
         } else {
             place(ci, cp, cursor)
-            if base < 0.0 and obl[ci] >= 0.0 { base = cursor + obl[ci] }
+            if base < 0.0 and obl[ci] >= 0.0 {
+                base = cursor + obl[ci]
+                src = ci
+            }
         }
         cursor = cursor + m + gap + between
         c = ln_next[ci]
     }
     if ca == CROSS_BASELINE and n > 0 { base = max_above }
     bl[i] = base
+    bl_src[i] = src
     if horiz {
         sz_w[i] = self_main
         sz_h[i] = self_cross
@@ -585,6 +609,7 @@ task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
 -- ------------------------------------------------------------ Stack (§5.3)
 
 task perform_stack(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    bl_src[i] = -1
     pilot mut w = 0.0
     pilot mut h = 0.0
     pilot mut any = false
@@ -631,7 +656,10 @@ task perform_stack(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
         if m == 0 {
             pilot y = (sh - oh[ci]) * fy
             place(ci, (sw - ow[ci]) * fx, y)
-            if base < 0.0 and obl[ci] >= 0.0 { base = y + obl[ci] }
+            if base < 0.0 and obl[ci] >= 0.0 {
+                base = y + obl[ci]
+                bl_src[i] = ci
+            }
         } else {
             pilot hl = (m & POS_LEFT) != 0
             pilot hr = (m & POS_RIGHT) != 0
@@ -785,6 +813,7 @@ task perform_wrap(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
         sz_h[i] = self_main
     }
     bl[i] = -1.0
+    bl_src[i] = -1
 }
 
 -- ------------------------------------------------------------ TextLeaf (§5.5)
@@ -809,6 +838,7 @@ task perform_text(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
     sz_w[i] = clampn(tx_c_w[i], mnw, mxw)
     sz_h[i] = clampn(tx_c_h[i], mnh, mxh)
     if tx_c_lines[i] > 0 { bl[i] = tx_ascent[i] } else { bl[i] = -1.0 }
+    bl_src[i] = -1
 }
 
 -- ------------------------------------------------------------ ScrollViewport (§5.6)
@@ -878,6 +908,7 @@ task perform_scroll(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
     sc_cw[i] = cw
     sc_ch[i] = ch
     bl[i] = -1.0
+    bl_src[i] = -1
     scroll_clamp_place(i)
     g_sbp = wb and hb
 }
