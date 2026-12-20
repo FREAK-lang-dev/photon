@@ -3,7 +3,7 @@
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::image::{Image, image_new, image_from_rgba, image_set_rgba, image_get, image_equal, rgba_pack, image_release}
 use self::crc::{crc32, crc32_word, adler32}
-use self::inflate::{inflate_error_text}
+use self::inflate::{Inflater, inflate_error_text, inflate_raw, INFLATE_OK}
 use self::png::{PngResult, png_encode, png_decode, png_result_ok, png_error_text, png_read_file, png_write_file, PNG_OK, PNG_ERR_TRUNCATED, PNG_ERR_SIGNATURE, PNG_ERR_CRC, PNG_ERR_ZLIB, PNG_ERR_UNSUPPORTED, PNG_ERR_HEADER, PNG_ERR_TOO_LARGE, PNG_ERR_DATA, PNG_ERR_IO}
 
 -- IEND's CRC over the tag alone (PNG spec; docs/07 §2.1 step 6).
@@ -286,6 +286,25 @@ task test_malformed() -> void {
     good.release()
 }
 
+-- Dynamic blocks declaring all 32 distance codes (HDIST = 31), made by
+-- tools/gen_deflate_hdist32.py (checked against zlib with 30 codes): literal 'A',
+-- then a length-3 match at distance code 0 (distance 1) or code 30.
+task hd32_bytes(xs: List<int>) -> ByteBuffer {
+    pilot b = ByteBuffer::new()
+    for each x in xs { b.write_byte(x) }
+    give back b
+}
+
+task test_inflate_hdist32() -> void {
+    pilot good = hd32_bytes([13, 255, 33, 9, 0, 0, 0, 192, 48, 100, 123, 255, 82, 223, 0, 0, 0, 0, 0, 0, 0, 24, 49])
+    pilot s = inflate_raw(good, 0, good.length(), 64, 64)
+    test_assert_word("32 distance codes accepted", "ok", inflate_error_text(s.error_code))
+    test_assert_word("32 distance codes output", "AAAA", s.out.to_word())
+    pilot bad = hd32_bytes([13, 255, 33, 9, 0, 0, 0, 192, 48, 100, 123, 255, 82, 223, 0, 0, 0, 0, 0, 0, 0, 24, 57])
+    pilot sb = inflate_raw(bad, 0, bad.length(), 64, 64)
+    test_assert("distance code 30 rejected", sb.error_code != INFLATE_OK)
+}
+
 -- Garbage inside a real compressed stream (CRC fixed so inflate sees it):
 -- any result is fine as long as nothing panics or overruns.
 task test_inflate_fuzz() -> void {
@@ -336,6 +355,7 @@ task main() {
     test_file_io()
     test_malformed()
     test_inflate_fuzz()
+    test_inflate_hdist32()
     test_timing()
     say "png_test: all checks passed"
 }

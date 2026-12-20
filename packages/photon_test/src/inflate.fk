@@ -353,7 +353,10 @@ task inflate_dynamic(s: Inflater) -> void {
     pilot ndist = inflate_bits(s, 5) + 1
     pilot ncode = inflate_bits(s, 4) + 4
     if s.error_code != INFLATE_OK { give back }
-    if nlen > 286 or ndist > 30 {
+    -- RFC 1951 §3.2.7 lets HDIST describe up to 32 distance codes; codes 30
+    -- and 31 must never be used, which inflate_codes rejects when it meets
+    -- one. (zlib refuses ndist > 30 outright; we follow the RFC.)
+    if nlen > 286 or ndist > 32 {
         inflate_fail(s, INFLATE_ERR_BAD_TABLE)
         give back
     }
