@@ -4,6 +4,9 @@ version = "0.1.0"
 kind = "lib"
 description = "Photon verification harness: pure-FREAK PNG codec (encode + full inflate decode) and a golden pixel-diff engine with agent-readable JSON reports."
 
+[dependencies]
+photon_core = { path = "../photon_core" }
+
 [modules]
 image = "src/image.fk"
 crc = "src/crc.fk"

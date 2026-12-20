@@ -13,6 +13,10 @@
 use self::image::{Image, image_new, IMAGE_BPP}
 use self::crc::{crc32}
 use self::inflate::{Inflater, inflate_zlib, INFLATE_OK}
+-- AGENTS.md rule 7: multi-byte fields of the file go through ByteReader.
+-- Bit-packed samples of the already inflated scanlines (png_sample) are
+-- read from that internal buffer directly, after its size was checked.
+use photon_core::{ByteReader, reader_new, reader_range, reader_failed, read_u8, read_u16_be, read_u32_be, peek_u32_be}
 
 fixed pilot PNG_OK: int = 0
 fixed pilot PNG_ERR_TRUNCATED: int = 1
@@ -222,10 +226,6 @@ task png_write_file(path: word, img: Image) -> int {
 
 -- ---------------------------------------------------------------- decoder
 
-task png_u32be(b: ByteBuffer, at: int) -> int {
-    give back (b.byte_at(at) << 24) | (b.byte_at(at + 1) << 16) | (b.byte_at(at + 2) << 8) | b.byte_at(at + 3)
-}
-
 task png_fail(code: int, detail: int) -> PngResult {
     give back PngResult { error_code: code, detail: detail, img: image_new(0, 0) }
 }
@@ -342,14 +342,16 @@ task png_to_rgba(raw: ByteBuffer, w: int, h: int, ctype: int, depth: int, stride
     pilot mut k1 = -1
     pilot mut k2 = -1
     if ctype == 0 and trns_n >= 2 {
-        key_on = true
-        k0 = (trns.byte_at(0) << 8) | trns.byte_at(1)
+        pilot kr = reader_new(trns)
+        k0 = read_u16_be(kr)
+        key_on = not reader_failed(kr)
     }
     if ctype == 2 and trns_n >= 6 {
-        key_on = true
-        k0 = (trns.byte_at(0) << 8) | trns.byte_at(1)
-        k1 = (trns.byte_at(2) << 8) | trns.byte_at(3)
-        k2 = (trns.byte_at(4) << 8) | trns.byte_at(5)
+        pilot kr = reader_new(trns)
+        k0 = read_u16_be(kr)
+        k1 = read_u16_be(kr)
+        k2 = read_u16_be(kr)
+        key_on = not reader_failed(kr)
     }
     if ctype == 6 and depth == 8 {
         -- fast path: rows are already RGBA8
@@ -451,13 +453,14 @@ task png_decode(data: ByteBuffer) -> PngResult {
     pilot mut idat_ended = false
     pilot mut have_plte = false
     pilot mut have_trns = false
+    pilot rd = reader_new(data)
     pilot mut p = 8
     repeat while not have_iend {
         if p + 12 > len {
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_TRUNCATED, 0)
         }
-        pilot clen = png_u32be(data, p)
+        pilot clen = peek_u32_be(rd, p)
         if clen > PNG_MAX_CHUNK_LEN {
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_DATA, 0)
@@ -468,7 +471,11 @@ task png_decode(data: ByteBuffer) -> PngResult {
         }
         pilot tag = p + 4
         pilot body = p + 8
-        pilot want_crc = png_u32be(data, body + clen)
+        pilot want_crc = peek_u32_be(rd, body + clen)
+        if reader_failed(rd) {
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_TRUNCATED, 0)
+        }
         if crc32(data, tag, 4 + clen) != want_crc {
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_CRC, 0)
@@ -478,13 +485,18 @@ task png_decode(data: ByteBuffer) -> PngResult {
                 png_release2(palette, trns, idat)
                 give back png_fail(PNG_ERR_HEADER, 0)
             }
-            w = png_u32be(data, body)
-            h = png_u32be(data, body + 4)
-            depth = data.byte_at(body + 8)
-            ctype = data.byte_at(body + 9)
-            pilot comp = data.byte_at(body + 10)
-            pilot filt = data.byte_at(body + 11)
-            pilot lace = data.byte_at(body + 12)
+            pilot hr = reader_range(data, body, 13)
+            w = read_u32_be(hr)
+            h = read_u32_be(hr)
+            depth = read_u8(hr)
+            ctype = read_u8(hr)
+            pilot comp = read_u8(hr)
+            pilot filt = read_u8(hr)
+            pilot lace = read_u8(hr)
+            if reader_failed(hr) {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_TRUNCATED, 0)
+            }
             if w < 1 or h < 1 or comp != 0 or filt != 0 or lace > 1 {
                 png_release2(palette, trns, idat)
                 give back png_fail(PNG_ERR_HEADER, 0)
