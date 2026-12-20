@@ -4,7 +4,7 @@
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::image::{Image, image_new, image_set_rgba, image_get, image_clone, image_equal, rgba_pack, image_release}
 use self::png::{PngResult, png_read_file, PNG_OK}
-use self::golden::{golden_check, golden_check_full, golden_root, golden_path, golden_parent, golden_out_dir}
+use self::golden::{golden_check, golden_check_full, golden_root, golden_path, golden_parent, golden_out_dir, golden_error_json}
 
 fixed pilot TMP_GOLDEN: word = "test_out/golden_test/golden"
 fixed pilot TMP_OUT: word = "test_out/golden_test/out"
@@ -17,6 +17,16 @@ task scene(w: int, h: int) -> Image {
         }
     }
     give back img
+}
+
+task json_has(hay: word, needle: word) -> bool {
+    pilot n = needle.length()
+    pilot mut i = 0
+    repeat while i + n <= hay.length() {
+        if hay.substring(i, n) == needle { give back true }
+        i += 1
+    }
+    give back false
 }
 
 task forget(path: word) -> void {
@@ -73,6 +83,12 @@ task test_temp_dir() -> void {
     test_assert("vulkan errors fail in update mode", not golden_check_full("scene_vk", img, 0, 0.0, 2))
     process::set_env("PHOTON_UPDATE_GOLDENS", "")
     test_assert("no golden written with vulkan errors", not fs::exists(TMP_GOLDEN + "/scene_vk.png"))
+    -- the refusal is reported as JSON like every other failure (docs/07 §3)
+    pilot vj = golden_error_json("scene_vk", "vulkan_validation", "refused", "g/scene_vk.png", "", 2)
+    test_assert("refusal json status", json_has(vj, "\"status\": \"FAIL\""))
+    test_assert("refusal json error", json_has(vj, "\"error\": \"vulkan_validation\""))
+    test_assert("refusal json count", json_has(vj, "\"vulkan_validation_errors\": 2,"))
+    test_assert("refusal json no artifacts", json_has(vj, "\"artifacts\": " + "{" + "}"))
     -- 5. real mismatch -> artifacts on disk
     forget(TMP_OUT + "/scene_actual.png")
     forget(TMP_OUT + "/scene_diff.png")

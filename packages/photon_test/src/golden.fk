@@ -83,8 +83,10 @@ task golden_update_mode() -> bool {
     give back process::env("PHOTON_UPDATE_GOLDENS") == "1"
 }
 
--- JSON for failures that never reached the pixel diff.
-task golden_error_json(name: word, kind: word, detail: word, golden: word, actual_path: word) -> word {
+-- JSON for failures that never reached the pixel diff (docs/07 §3: every
+-- failed golden check prints one). vulkan_errors is the count the caller
+-- reported for the run.
+task golden_error_json(name: word, kind: word, detail: word, golden: word, actual_path: word, vulkan_errors: int) -> word {
     pilot nl = "\n"
     pilot mut j = "{" + nl
     j = j + "  \"status\": \"FAIL\"," + nl
@@ -92,6 +94,7 @@ task golden_error_json(name: word, kind: word, detail: word, golden: word, actua
     j = j + "  \"error\": " + diff_json_string(kind) + "," + nl
     j = j + "  \"detail\": " + diff_json_string(detail) + "," + nl
     j = j + "  \"golden\": " + diff_json_string(golden) + "," + nl
+    j = j + "  \"vulkan_validation_errors\": " + vulkan_errors.to_word() + "," + nl
     if actual_path == "" {
         j = j + "  \"artifacts\": " + "{" + "}" + nl
     } else {
@@ -120,6 +123,7 @@ task golden_check_full(name: word, actual: Image, tol: int, max_outlier_ratio: n
         -- Vulkan errors must not become the new reference.
         if vulkan_errors != 0 {
             say "FAIL " + name + ": not updating golden, run had " + vulkan_errors.to_word() + " Vulkan validation error(s)"
+            say golden_error_json(name, "vulkan_validation", "golden update refused: the run reported Vulkan validation errors", golden, "", vulkan_errors)
             give back false
         }
         golden_mkdir_p(golden_root())
@@ -134,14 +138,14 @@ task golden_check_full(name: word, actual: Image, tol: int, max_outlier_ratio: n
     if not fs::exists(golden) {
         pilot saved = golden_save_actual(name, actual)
         say "FAIL " + name + ": golden missing at " + golden + "; rerun with PHOTON_UPDATE_GOLDENS=1 to create it"
-        say golden_error_json(name, "golden_missing", "no golden PNG at this path", golden, saved)
+        say golden_error_json(name, "golden_missing", "no golden PNG at this path", golden, saved, vulkan_errors)
         give back false
     }
     pilot g = png_read_file(golden)
     if g.error_code != PNG_OK {
         pilot saved = golden_save_actual(name, actual)
         say "FAIL " + name + ": golden " + golden + " is unreadable (" + png_error_text(g.error_code) + ")"
-        say golden_error_json(name, "golden_unreadable", png_error_text(g.error_code), golden, saved)
+        say golden_error_json(name, "golden_unreadable", png_error_text(g.error_code), golden, saved, vulkan_errors)
         image_release(g.img)
         give back false
     }
