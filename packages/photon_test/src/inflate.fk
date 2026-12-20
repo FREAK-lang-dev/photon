@@ -10,6 +10,7 @@
 -- keeps its Huffman tables in module globals (0.16.1 shapes cannot hold
 -- lists), so it is not re-entrant across threads.
 use self::crc::{adler32}
+use photon_core::{ByteReader, reader_new, reader_failed, peek_u32_be}
 
 fixed pilot INFLATE_OK: int = 0
 fixed pilot INFLATE_ERR_TRUNCATED: int = 1
@@ -475,9 +476,11 @@ task inflate_zlib(src: ByteBuffer, from: int, count: int, limit: int, size_hint:
         if at + 4 > from + count {
             inflate_fail(s, INFLATE_ERR_TRUNCATED)
         } else {
-            pilot want = (src.byte_at(at) << 24) | (src.byte_at(at + 1) << 16) | (src.byte_at(at + 2) << 8) | src.byte_at(at + 3)
+            pilot tr = reader_new(src)
+            pilot want = peek_u32_be(tr, at)
             pilot o = s.out
-            if adler32(o, 0, o.length()) != want { inflate_fail(s, INFLATE_ERR_ADLER) }
+            if reader_failed(tr) { inflate_fail(s, INFLATE_ERR_TRUNCATED) }
+            else if adler32(o, 0, o.length()) != want { inflate_fail(s, INFLATE_ERR_ADLER) }
         }
     }
     give back s
