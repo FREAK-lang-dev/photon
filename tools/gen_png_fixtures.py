@@ -183,10 +183,12 @@ def build(name, w, h, ctype, depth, filters=(0, 1, 2, 3, 4), level=9, strategy=N
     if idat_split > 0:
         for i in range(0, len(z), idat_split):
             png += chunk(b"IDAT", z[i:i + idat_split])
-            if extra_chunks and i == 0:
-                png += chunk(b"tIME", bytes([0x07, 0xEA, 12, 19, 12, 0, 0]))
     else:
         png += chunk(b"IDAT", z)
+    # PNG requires consecutive IDAT chunks, so the extra ancillary chunk goes
+    # after the IDAT run, before IEND.
+    if extra_chunks:
+        png += chunk(b"tIME", bytes([0x07, 0xEA, 12, 19, 12, 0, 0]))
     png += chunk(b"IEND", b"")
 
     rgba = bytearray()
@@ -237,7 +239,7 @@ def main():
     # fixed-Huffman strategy, noise (many literals)
     made.append(build("rgb8_fixed_huffman", 17, 13, 2, 8, level=6, strategy=zlib.Z_FIXED,
                       seed=300))
-    # multiple IDAT chunks + ancillary chunks to skip (incl. between IDATs)
+    # multiple IDAT chunks + ancillary chunks to skip (before and after the IDAT run)
     made.append(build("rgba8_multi_idat", 17, 13, 6, 8, level=9, idat_split=37,
                       extra_chunks=True, seed=301))
     made.append(build("gray4_multi_idat_l0", 17, 13, 0, 4, level=0, idat_split=11, seed=302))
