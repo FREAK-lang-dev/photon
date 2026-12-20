@@ -1,7 +1,7 @@
 -- photon_test::diff: counts, bbox, quadrants, samples, JSON shape, heatmap.
 use std::test::{test_assert, test_assert_int, test_assert_word}
 use self::image::{Image, image_new, image_set_rgba, image_set, image_get, image_clone, image_fill, rgba_pack, image_release}
-use self::diff::{DiffReport, diff_images, diff_images_ratio, diff_passed, diff_bbox_x, diff_bbox_y, diff_bbox_w, diff_bbox_h, diff_sample_x, diff_sample_y, diff_sample_expected, diff_sample_actual, diff_mismatch_percent_text, diff_report_json, diff_summary, diff_heatmap, diff_report_release, diff_json_string, DIFF_DEFAULT_TOL}
+use self::diff::{DiffReport, diff_images, diff_images_ratio, diff_allowed_count, diff_passed, diff_bbox_x, diff_bbox_y, diff_bbox_w, diff_bbox_h, diff_sample_x, diff_sample_y, diff_sample_expected, diff_sample_actual, diff_mismatch_percent_text, diff_report_json, diff_summary, diff_heatmap, diff_report_release, diff_json_string, DIFF_DEFAULT_TOL}
 
 task pattern(w: int, h: int) -> Image {
     pilot img = image_new(w, h)
@@ -143,6 +143,15 @@ task test_block() -> void {
     test_assert("ratio 5% passes", diff_passed(ok5))
     pilot no4 = diff_images_ratio(a, e, 2, 0.04)
     test_assert("ratio 4% fails", not diff_passed(no4))
+    -- allowed count = floor(total * ratio), exact at the docs/07 boundary,
+    -- never raised for products just below an integer
+    test_assert_int("allowed 480000 at 0.05%", 240, diff_allowed_count(480000, 0.0005))
+    test_assert_int("allowed 1000 at 0.3%", 3, diff_allowed_count(1000, 0.003))
+    test_assert_int("allowed just below 3 stays 2", 2, diff_allowed_count(1000, 0.0029999995))
+    test_assert_int("allowed zero ratio", 0, diff_allowed_count(1000, 0.0))
+    test_assert_int("allowed negative ratio", 0, diff_allowed_count(1000, -0.5))
+    test_assert_int("allowed full ratio", 1000, diff_allowed_count(1000, 1.0))
+    test_assert_int("allowed empty image", 0, diff_allowed_count(0, 0.5))
     -- validation errors force FAIL even when pixels pass
     pilot vj = diff_report_json(ok5, "gpu", 3, "", "")
     expect_has("vulkan errors fail", vj, "\"status\": \"FAIL\"")
@@ -208,6 +217,7 @@ task test_dimension_mismatch() -> void {
     diff_report_release(rz)
     pilot rzz = diff_images(z, image_new(0, 0), 2)
     test_assert("empty vs empty passes", diff_passed(rzz))
+    test_assert_word("empty vs empty percent", "0.000", diff_mismatch_percent_text(rzz))
     diff_report_release(rzz)
     image_release(a)
     image_release(e)
