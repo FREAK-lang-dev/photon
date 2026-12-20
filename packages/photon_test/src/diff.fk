@@ -11,6 +11,7 @@
 -- quadrants = frame area split), max delta 255, no samples, and the JSON adds
 -- "error": "dimension_mismatch" and "expected_dimensions".
 use self::image::{Image, image_new, IMAGE_BPP}
+use self::png::{PNG_MAX_DECODED_BYTES}
 
 -- docs/07 §3.1 default channel tolerance for anti-aliased GPU output.
 fixed pilot DIFF_DEFAULT_TOL: int = 2
@@ -370,6 +371,17 @@ task diff_heatmap(actual: Image, expected: Image, tol: int) -> Image {
         pilot mut h = actual.h
         if expected.w > w { w = expected.w }
         if expected.h > h { h = expected.h }
+        -- The union of two in-limit sizes can pass the PNG limit (16384x2
+        -- vs 2x16384); fall back to the larger of the two so the heatmap
+        -- can always be written. It is solid magenta either way.
+        if w * h * IMAGE_BPP > PNG_MAX_DECODED_BYTES {
+            w = actual.w
+            h = actual.h
+            if expected.w * expected.h > w * h {
+                w = expected.w
+                h = expected.h
+            }
+        }
         pilot n = w * h
         pilot mut px = ByteBuffer::with_capacity(n * IMAGE_BPP + 1)
         repeat n times {
