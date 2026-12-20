@@ -185,6 +185,102 @@ task test_file_io() -> void {
     image_release(r.img)
 }
 
+task slurp_fixture(name: word) -> ByteBuffer {
+    pilot t = fs::read_bytes_ticket("tests/fixtures/" + name + ".png")
+    if not fs::result_ok(t) {
+        fs::result_release(t)
+        test_assert("readable fixture " + name, false)
+    }
+    pilot bytes: ByteBuffer = fs::result_bytes(t)
+    fs::result_release(t)
+    give back bytes
+}
+
+-- Copy of src with a chunk (tag + body bytes, CRC computed) inserted at
+-- byte offset at, which must be a chunk boundary.
+task with_chunk(src: ByteBuffer, at: int, tag: word, body: List<int>) -> ByteBuffer {
+    pilot mut b = ByteBuffer::with_capacity(src.length() + 12 + body.length())
+    for each i in 0..at { b.write_byte(src.byte_at(i)) }
+    pilot start = b.length()
+    for each k in 0..4 { b.write_byte(0) }
+    put_u32be(b, start, body.length())
+    for each i in 0..4 { b.write_byte(tag.byte_at(i)) }
+    for each v in body { b.write_byte(v) }
+    for each k in 0..4 { b.write_byte(0) }
+    fix_crc(b, start)
+    for each i in at..src.length() { b.write_byte(src.byte_at(i)) }
+    give back b
+}
+
+-- Offset just past the chunk that starts at p.
+task chunk_end(b: ByteBuffer, p: int) -> int {
+    give back p + 12 + u32be(b, p)
+}
+
+-- PNG §5.6 chunk ordering and the per-type payload rules.
+task test_chunk_order() -> void {
+    pilot g = gradient(7, 5)
+    pilot rgba = png_encode(g)
+    pilot n = rgba.length()
+    pilot idat = find_chunk(rgba, "IDAT")
+    pilot after_idat = chunk_end(rgba, idat)
+    -- an IDAT after the IDAT run was closed by another chunk
+    pilot mut split = with_chunk(rgba, after_idat, "tEXt", [65, 0, 66])
+    pilot mut again = ByteBuffer::with_capacity(split.length() + 64)
+    pilot resume = chunk_end(split, after_idat)
+    for each i in 0..resume { again.write_byte(split.byte_at(i)) }
+    for each i in idat..after_idat { again.write_byte(rgba.byte_at(i)) }
+    for each i in resume..split.length() { again.write_byte(split.byte_at(i)) }
+    expect_code("IDAT after the IDAT run", PNG_ERR_DATA, again)
+    -- an ancillary chunk after the IDAT run is fine
+    expect_code("tEXt after IDAT ok", PNG_OK, split)
+    -- IEND must be empty
+    pilot mut fat_end = with_chunk(prefix(rgba, n - 12), n - 12, "IEND", [0])
+    expect_code("nonempty IEND", PNG_ERR_DATA, fat_end)
+    -- tRNS is not allowed with an alpha channel; a suggested PLTE is
+    pilot mut trns6 = with_chunk(rgba, 33, "tRNS", [0, 0, 0, 0, 0, 0])
+    expect_code("tRNS on RGBA", PNG_ERR_DATA, trns6)
+    pilot mut plte6 = with_chunk(rgba, 33, "PLTE", [1, 2, 3])
+    expect_code("suggested PLTE on RGBA ok", PNG_OK, plte6)
+    image_release(g)
+
+    -- greyscale (colour type 0, depth 8)
+    pilot grey = slurp_fixture("ct0_d8_l0")
+    pilot mut gt_ok = with_chunk(grey, 33, "tRNS", [0, 7])
+    expect_code("grey tRNS 2 bytes ok", PNG_OK, gt_ok)
+    pilot mut gt_bad = with_chunk(grey, 33, "tRNS", [0, 7, 0])
+    expect_code("grey tRNS 3 bytes", PNG_ERR_DATA, gt_bad)
+    pilot mut gt_twice = with_chunk(gt_ok, 33, "tRNS", [0, 7])
+    expect_code("grey tRNS twice", PNG_ERR_DATA, gt_twice)
+    pilot mut gt_late = with_chunk(grey, grey.length() - 12, "tRNS", [0, 7])
+    expect_code("grey tRNS after IDAT", PNG_ERR_DATA, gt_late)
+    pilot mut gp = with_chunk(grey, 33, "PLTE", [1, 2, 3])
+    expect_code("PLTE on greyscale", PNG_ERR_DATA, gp)
+
+    -- indexed (colour type 3, depth 4: at most 16 entries), PLTE then tRNS
+    pilot pal = slurp_fixture("pal4_trns")
+    expect_code("pal4 baseline ok", PNG_OK, pal)
+    pilot plte = find_chunk(pal, "PLTE")
+    pilot trns = find_chunk(pal, "tRNS")
+    pilot mut dup_plte = with_chunk(pal, plte, "PLTE", [1, 2, 3])
+    expect_code("PLTE twice", PNG_ERR_DATA, dup_plte)
+    pilot mut dup_trns = with_chunk(pal, chunk_end(pal, trns), "tRNS", [0])
+    expect_code("tRNS twice", PNG_ERR_DATA, dup_trns)
+    pilot mut early_trns = with_chunk(pal, plte, "tRNS", [0])
+    expect_code("tRNS before PLTE", PNG_ERR_DATA, early_trns)
+    pilot pidat = find_chunk(pal, "IDAT")
+    pilot mut late_plte = with_chunk(pal, chunk_end(pal, pidat), "PLTE", [1, 2, 3])
+    expect_code("PLTE after IDAT", PNG_ERR_DATA, late_plte)
+    -- 17 entries is one more than depth 4 allows
+    pilot mut big: List<int> = []
+    for each i in 0..51 { big.push(i) }
+    pilot mut big_plte = with_chunk(prefix(pal, plte), plte, "PLTE", big)
+    pilot mut rest = ByteBuffer::with_capacity(pal.length() + 64)
+    for each i in 0..big_plte.length() { rest.write_byte(big_plte.byte_at(i)) }
+    for each i in chunk_end(pal, plte)..pal.length() { rest.write_byte(pal.byte_at(i)) }
+    expect_code("PLTE past 2^depth entries", PNG_ERR_DATA, rest)
+}
+
 task test_malformed() -> void {
     pilot g = gradient(7, 5)
     pilot mut good = png_encode(g)
@@ -354,6 +450,7 @@ task main() {
     test_roundtrips()
     test_file_io()
     test_malformed()
+    test_chunk_order()
     test_inflate_fuzz()
     test_inflate_hdist32()
     test_timing()

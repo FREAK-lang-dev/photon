@@ -446,6 +446,11 @@ task png_decode(data: ByteBuffer) -> PngResult {
     pilot mut trns = ByteBuffer::new()
     pilot mut idat = ByteBuffer::new()
     pilot mut idat_count = 0
+    -- chunk-order state (PNG §5.6): IDATs are consecutive, PLTE comes once
+    -- before tRNS and IDAT, tRNS comes once before IDAT
+    pilot mut idat_ended = false
+    pilot mut have_plte = false
+    pilot mut have_trns = false
     pilot mut p = 8
     repeat while not have_iend {
         if p + 12 > len {
@@ -496,6 +501,10 @@ task png_decode(data: ByteBuffer) -> PngResult {
             raw_len = h * (stride + 1)
             have_ihdr = true
         } else if png_tag_is(data, tag, "IDAT") {
+            if idat_ended {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_DATA, 0)
+            }
             -- a deflate stream is never much larger than its input; anything
             -- far past that is hostile padding
             if idat.length() + clen > 2 * raw_len + 65536 {
@@ -505,14 +514,38 @@ task png_decode(data: ByteBuffer) -> PngResult {
             for each i in body..(body + clen) { idat.write_byte(data.byte_at(i)) }
             idat_count += 1
         } else if png_tag_is(data, tag, "PLTE") {
-            if clen % 3 != 0 or clen > 768 or clen == 0 {
+            if idat_count > 0 { idat_ended = true }
+            -- one PLTE, before tRNS and IDAT; never for greyscale; at most
+            -- 2^depth entries for indexed colour
+            pilot entries = clen / 3
+            pilot bad_order = have_plte or have_trns or idat_count > 0
+            pilot bad_type = ctype == 0 or ctype == 4
+            pilot bad_count = ctype == 3 and entries > (1 << depth)
+            if clen % 3 != 0 or clen > 768 or clen == 0 or bad_order or bad_type or bad_count {
                 png_release2(palette, trns, idat)
                 give back png_fail(PNG_ERR_DATA, 0)
             }
             for each i in body..(body + clen) { palette.write_byte(data.byte_at(i)) }
+            have_plte = true
         } else if png_tag_is(data, tag, "tRNS") {
+            if idat_count > 0 { idat_ended = true }
+            -- one tRNS, before IDAT, after PLTE for indexed colour; the
+            -- payload length is fixed by the colour type (never 4 or 6)
+            pilot mut len_ok = false
+            if ctype == 0 { len_ok = clen == 2 }
+            if ctype == 2 { len_ok = clen == 6 }
+            if ctype == 3 { len_ok = have_plte and clen <= palette.length() / 3 }
+            if have_trns or idat_count > 0 or not len_ok {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_DATA, 0)
+            }
             for each i in body..(body + clen) { trns.write_byte(data.byte_at(i)) }
+            have_trns = true
         } else if png_tag_is(data, tag, "IEND") {
+            if clen != 0 {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_DATA, 0)
+            }
             have_iend = true
         } else if png_tag_is(data, tag, "IHDR") {
             png_release2(palette, trns, idat)
@@ -521,6 +554,9 @@ task png_decode(data: ByteBuffer) -> PngResult {
             -- unknown critical chunk (upper-case first letter)
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_UNSUPPORTED, 0)
+        } else if idat_count > 0 {
+            -- any ancillary chunk after IDAT closes the IDAT run
+            idat_ended = true
         }
         p = body + clen + 4
     }
