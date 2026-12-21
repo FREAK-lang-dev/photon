@@ -62,7 +62,7 @@ task with_name(name: word, rest: word) -> word {
 
 task dump_kind(i: int) -> word {
     pilot k = ln_kind[i]
-    pilot name = ln_name[i]
+    pilot name = dump_escape(ln_name[i])
     if k == KIND_BOX {
         if name.length() == 0 { give back "Box" }
         give back "Box(" + name + ")"

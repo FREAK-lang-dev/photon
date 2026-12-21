@@ -168,7 +168,17 @@ task named_box() -> void {
     snap("box named", t, root, "[0:1] Box(root) [B] c=(10..10, 20..20) -> sz=(10.0, 20.0) @(0.0, 0.0)\n")
 }
 
+-- A name is one line of the dump, whatever is in it.
+task name_is_escaped() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_name(t, root, "a\nb\"c")
+    layout_root(t, root, 10.0, 10.0)
+    snap("box name escaped", t, root, "[0:1] Box(a\\nb\\\"c) [B] c=(10..10, 10..10) -> sz=(10.0, 10.0) @(0.0, 0.0)\n")
+}
+
 task main() {
+    name_is_escaped()
     fixed_in_loose()
     fixed_in_tight()
     align_center()
