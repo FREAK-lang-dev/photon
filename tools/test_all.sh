@@ -9,7 +9,12 @@ packages=(photon_core photon_test)
 status=0
 for pkg in "${packages[@]}"; do
   dir="$root/packages/$pkg"
-  [ -d "$dir" ] || continue
+  if [ ! -d "$dir" ]; then
+    # A missing package is a failure: CI must never pass without running it.
+    echo "== $pkg: MISSING package directory $dir" >&2
+    status=1
+    continue
+  fi
   echo "== $pkg ${1:-}"
   if ! (cd "$dir" && NO_COLOR=1 freak test "$@"); then
     status=1

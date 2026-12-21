@@ -11,6 +11,16 @@ fixed pilot ARENA_ERR_NONE: int = 0
 fixed pilot ARENA_ERR_BAD_ALIGN: int = 1
 fixed pilot ARENA_ERR_BAD_SIZE: int = 2
 
+-- Largest arena a frame may grow to: 1 GiB. A frame's transient data (quad
+-- instances, glyph runs, layout scratch) is megabytes at most, so a request
+-- past this is a bug; refusing it keeps a bad size from looping in
+-- push_zeros or overflowing offset arithmetic. Raise it only together with
+-- a real workload that needs more.
+fixed pilot FRAME_ARENA_MAX_BYTES: int = 1073741824
+
+-- error_code is sticky, like ByteReader's: the first bad request sets it and
+-- later successful allocations and frame_reset leave it set, so one check
+-- after a frame catches any failure in it.
 shape FrameArena {
     buf: ByteBuffer
     cursor: int
@@ -35,23 +45,32 @@ task align_up(v: int, align: int) -> int {
 }
 
 -- Reserve `size` bytes aligned to `align` (a power of two). Returns the
--- offset, or -1 (and error_code) for a bad request. Contents are whatever
+-- offset, or -1 for a bad request (bad alignment, negative size, or an end
+-- past FRAME_ARENA_MAX_BYTES), which also sets the sticky error_code and
+-- leaves cursor and high_water unchanged. Contents are whatever
 -- the previous frame left there; use frame_alloc_zeroed when that matters.
 task frame_alloc(a: FrameArena, size: int, align: int) -> int {
     if not is_pow2(align) {
         a.error_code = ARENA_ERR_BAD_ALIGN
         give back -1
     }
-    if size < 0 {
+    if size < 0 or size > FRAME_ARENA_MAX_BYTES or align > FRAME_ARENA_MAX_BYTES {
         a.error_code = ARENA_ERR_BAD_SIZE
         give back -1
     }
+    -- cursor <= FRAME_ARENA_MAX_BYTES always holds, so these sums stay far
+    -- from the int limit.
     pilot off = align_up(a.cursor, align)
+    if off > FRAME_ARENA_MAX_BYTES - size {
+        a.error_code = ARENA_ERR_BAD_SIZE
+        give back -1
+    }
     pilot end = off + size
     pilot have = a.buf.length()
     if end > have {
         -- Grow geometrically so steady-state frames stop growing quickly.
         pilot mut want = have * 2
+        if want > FRAME_ARENA_MAX_BYTES { want = FRAME_ARENA_MAX_BYTES }
         if want < end { want = end }
         if want < 256 { want = 256 }
         push_zeros(a.buf, want - have)

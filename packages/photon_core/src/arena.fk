@@ -93,7 +93,10 @@ task slot_contains(m: SlotMap, h: int) -> bool {
     give back slot_state_at(m, i) == SLOT_LIVE and slot_gen_at(m, i) == g
 }
 
--- Column index for a live handle, or -1 for null/stale/foreign handles.
+-- Column index for a live handle, or -1 for null or stale handles.
+-- Handles carry no map identity: a handle from another SlotMap can pass if
+-- its index and generation happen to match a live slot here. Callers must
+-- look handles up in the map that issued them.
 task slot_index_checked(m: SlotMap, h: int) -> int {
     if slot_contains(m, h) { give back handle_index(h) }
     give back -1

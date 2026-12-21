@@ -13,6 +13,10 @@
 use self::image::{Image, image_new, IMAGE_BPP}
 use self::crc::{crc32}
 use self::inflate::{Inflater, inflate_zlib, INFLATE_OK}
+-- AGENTS.md rule 7: multi-byte fields of the file go through ByteReader.
+-- Bit-packed samples of the already inflated scanlines (png_sample) are
+-- read from that internal buffer directly, after its size was checked.
+use photon_core::{ByteReader, reader_new, reader_range, reader_failed, read_u8, read_u16_be, read_u32_be, peek_u32_be}
 
 fixed pilot PNG_OK: int = 0
 fixed pilot PNG_ERR_TRUNCATED: int = 1
@@ -145,11 +149,13 @@ task png_stored_byte(z: PngStoredWriter, v: int) -> void {
 }
 
 -- Encode an RGBA8 image as a PNG. Returns an empty buffer when the image is
--- empty or larger than PNG_MAX_DIM on either axis (PNG forbids 0 sizes).
+-- empty (PNG forbids 0 sizes), larger than PNG_MAX_DIM on either axis, or
+-- past PNG_MAX_DECODED_BYTES: the encoder accepts exactly what the decoder
+-- reads back, so a golden it writes is always readable.
 task png_encode(img: Image) -> ByteBuffer {
     pilot w = img.w
     pilot h = img.h
-    if w < 1 or h < 1 or w > PNG_MAX_DIM or h > PNG_MAX_DIM {
+    if w < 1 or h < 1 or w > PNG_MAX_DIM or h > PNG_MAX_DIM or w * h * IMAGE_BPP > PNG_MAX_DECODED_BYTES {
         give back ByteBuffer::new()
     }
     pilot px = img.px
@@ -219,10 +225,6 @@ task png_write_file(path: word, img: Image) -> int {
 }
 
 -- ---------------------------------------------------------------- decoder
-
-task png_u32be(b: ByteBuffer, at: int) -> int {
-    give back (b.byte_at(at) << 24) | (b.byte_at(at + 1) << 16) | (b.byte_at(at + 2) << 8) | b.byte_at(at + 3)
-}
 
 task png_fail(code: int, detail: int) -> PngResult {
     give back PngResult { error_code: code, detail: detail, img: image_new(0, 0) }
@@ -340,14 +342,16 @@ task png_to_rgba(raw: ByteBuffer, w: int, h: int, ctype: int, depth: int, stride
     pilot mut k1 = -1
     pilot mut k2 = -1
     if ctype == 0 and trns_n >= 2 {
-        key_on = true
-        k0 = (trns.byte_at(0) << 8) | trns.byte_at(1)
+        pilot kr = reader_new(trns)
+        k0 = read_u16_be(kr)
+        key_on = not reader_failed(kr)
     }
     if ctype == 2 and trns_n >= 6 {
-        key_on = true
-        k0 = (trns.byte_at(0) << 8) | trns.byte_at(1)
-        k1 = (trns.byte_at(2) << 8) | trns.byte_at(3)
-        k2 = (trns.byte_at(4) << 8) | trns.byte_at(5)
+        pilot kr = reader_new(trns)
+        k0 = read_u16_be(kr)
+        k1 = read_u16_be(kr)
+        k2 = read_u16_be(kr)
+        key_on = not reader_failed(kr)
     }
     if ctype == 6 and depth == 8 {
         -- fast path: rows are already RGBA8
@@ -444,13 +448,19 @@ task png_decode(data: ByteBuffer) -> PngResult {
     pilot mut trns = ByteBuffer::new()
     pilot mut idat = ByteBuffer::new()
     pilot mut idat_count = 0
+    -- chunk-order state (PNG §5.6): IDATs are consecutive, PLTE comes once
+    -- before tRNS and IDAT, tRNS comes once before IDAT
+    pilot mut idat_ended = false
+    pilot mut have_plte = false
+    pilot mut have_trns = false
+    pilot rd = reader_new(data)
     pilot mut p = 8
     repeat while not have_iend {
         if p + 12 > len {
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_TRUNCATED, 0)
         }
-        pilot clen = png_u32be(data, p)
+        pilot clen = peek_u32_be(rd, p)
         if clen > PNG_MAX_CHUNK_LEN {
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_DATA, 0)
@@ -461,7 +471,11 @@ task png_decode(data: ByteBuffer) -> PngResult {
         }
         pilot tag = p + 4
         pilot body = p + 8
-        pilot want_crc = png_u32be(data, body + clen)
+        pilot want_crc = peek_u32_be(rd, body + clen)
+        if reader_failed(rd) {
+            png_release2(palette, trns, idat)
+            give back png_fail(PNG_ERR_TRUNCATED, 0)
+        }
         if crc32(data, tag, 4 + clen) != want_crc {
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_CRC, 0)
@@ -471,13 +485,18 @@ task png_decode(data: ByteBuffer) -> PngResult {
                 png_release2(palette, trns, idat)
                 give back png_fail(PNG_ERR_HEADER, 0)
             }
-            w = png_u32be(data, body)
-            h = png_u32be(data, body + 4)
-            depth = data.byte_at(body + 8)
-            ctype = data.byte_at(body + 9)
-            pilot comp = data.byte_at(body + 10)
-            pilot filt = data.byte_at(body + 11)
-            pilot lace = data.byte_at(body + 12)
+            pilot hr = reader_range(data, body, 13)
+            w = read_u32_be(hr)
+            h = read_u32_be(hr)
+            depth = read_u8(hr)
+            ctype = read_u8(hr)
+            pilot comp = read_u8(hr)
+            pilot filt = read_u8(hr)
+            pilot lace = read_u8(hr)
+            if reader_failed(hr) {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_TRUNCATED, 0)
+            }
             if w < 1 or h < 1 or comp != 0 or filt != 0 or lace > 1 {
                 png_release2(palette, trns, idat)
                 give back png_fail(PNG_ERR_HEADER, 0)
@@ -494,6 +513,10 @@ task png_decode(data: ByteBuffer) -> PngResult {
             raw_len = h * (stride + 1)
             have_ihdr = true
         } else if png_tag_is(data, tag, "IDAT") {
+            if idat_ended {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_DATA, 0)
+            }
             -- a deflate stream is never much larger than its input; anything
             -- far past that is hostile padding
             if idat.length() + clen > 2 * raw_len + 65536 {
@@ -503,14 +526,38 @@ task png_decode(data: ByteBuffer) -> PngResult {
             for each i in body..(body + clen) { idat.write_byte(data.byte_at(i)) }
             idat_count += 1
         } else if png_tag_is(data, tag, "PLTE") {
-            if clen % 3 != 0 or clen > 768 or clen == 0 {
+            if idat_count > 0 { idat_ended = true }
+            -- one PLTE, before tRNS and IDAT; never for greyscale; at most
+            -- 2^depth entries for indexed colour
+            pilot entries = clen / 3
+            pilot bad_order = have_plte or have_trns or idat_count > 0
+            pilot bad_type = ctype == 0 or ctype == 4
+            pilot bad_count = ctype == 3 and entries > (1 << depth)
+            if clen % 3 != 0 or clen > 768 or clen == 0 or bad_order or bad_type or bad_count {
                 png_release2(palette, trns, idat)
                 give back png_fail(PNG_ERR_DATA, 0)
             }
             for each i in body..(body + clen) { palette.write_byte(data.byte_at(i)) }
+            have_plte = true
         } else if png_tag_is(data, tag, "tRNS") {
+            if idat_count > 0 { idat_ended = true }
+            -- one tRNS, before IDAT, after PLTE for indexed colour; the
+            -- payload length is fixed by the colour type (never 4 or 6)
+            pilot mut len_ok = false
+            if ctype == 0 { len_ok = clen == 2 }
+            if ctype == 2 { len_ok = clen == 6 }
+            if ctype == 3 { len_ok = have_plte and clen <= palette.length() / 3 }
+            if have_trns or idat_count > 0 or not len_ok {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_DATA, 0)
+            }
             for each i in body..(body + clen) { trns.write_byte(data.byte_at(i)) }
+            have_trns = true
         } else if png_tag_is(data, tag, "IEND") {
+            if clen != 0 {
+                png_release2(palette, trns, idat)
+                give back png_fail(PNG_ERR_DATA, 0)
+            }
             have_iend = true
         } else if png_tag_is(data, tag, "IHDR") {
             png_release2(palette, trns, idat)
@@ -519,6 +566,9 @@ task png_decode(data: ByteBuffer) -> PngResult {
             -- unknown critical chunk (upper-case first letter)
             png_release2(palette, trns, idat)
             give back png_fail(PNG_ERR_UNSUPPORTED, 0)
+        } else if idat_count > 0 {
+            -- any ancillary chunk after IDAT closes the IDAT run
+            idat_ended = true
         }
         p = body + clen + 4
     }

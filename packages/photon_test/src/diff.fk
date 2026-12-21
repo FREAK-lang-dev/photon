@@ -11,6 +11,7 @@
 -- quadrants = frame area split), max delta 255, no samples, and the JSON adds
 -- "error": "dimension_mismatch" and "expected_dimensions".
 use self::image::{Image, image_new, IMAGE_BPP}
+use self::png::{PNG_MAX_DECODED_BYTES}
 
 -- docs/07 §3.1 default channel tolerance for anti-aliased GPU output.
 fixed pilot DIFF_DEFAULT_TOL: int = 2
@@ -99,6 +100,22 @@ task diff_fill_quadrants(r: DiffReport, w: int, h: int) -> void {
     r.q_bottom_right = (w - lw) * (h - th)
 }
 
+-- Largest count c with c / total <= ratio, judged by correctly rounded
+-- division, so 240 of 480000 at ratio 0.0005 is allowed even if the product
+-- 480000 * 0.0005 rounds a hair low, and nothing above floor(total * ratio)
+-- in exact arithmetic is ever added.
+task diff_allowed_count(total: int, ratio: num) -> int {
+    if total <= 0 or not (ratio > 0.0) { give back 0 }
+    if ratio >= 1.0 { give back total }
+    pilot tn = total.to_num()
+    pilot mut c = (tn * ratio).to_int()
+    if c < 0 { c = 0 }
+    if c > total { c = total }
+    repeat while c < total and (c + 1).to_num() / tn <= ratio { c += 1 }
+    repeat while c > 0 and c.to_num() / tn > ratio { c -= 1 }
+    give back c
+}
+
 -- Compare with an allowed outlier ratio (fraction of pixels, e.g. 0.0005
 -- for docs/07's cross-GPU 0.05%).
 task diff_images_ratio(actual: Image, expected: Image, tol: int, max_outlier_ratio: num) -> DiffReport {
@@ -107,8 +124,7 @@ task diff_images_ratio(actual: Image, expected: Image, tol: int, max_outlier_rat
     pilot total = w * h
     pilot mut ratio = max_outlier_ratio
     if ratio < 0.0 { ratio = 0.0 }
-    -- tiny epsilon so 480000 * 0.0005 lands on 240, not 239.99999
-    pilot allowed = (total.to_num() * ratio + 0.000001).to_int()
+    pilot allowed = diff_allowed_count(total, ratio)
     pilot r = DiffReport { passed: false, dims_match: true, width: w, height: h, expected_w: expected.w, expected_h: expected.h, total_pixels: total, mismatch_pixels: 0, near_pixels: 0, max_channel_delta: 0, bbox_x0: 0, bbox_y0: 0, bbox_x1: -1, bbox_y1: -1, q_top_left: 0, q_top_right: 0, q_bottom_left: 0, q_bottom_right: 0, tolerance: tol, allowed_mismatch: allowed, sample_count: 0, samples: ByteBuffer::with_capacity(DIFF_MAX_SAMPLES * DIFF_SAMPLE_BYTES) }
     if w != expected.w or h != expected.h {
         r.dims_match = false
@@ -234,7 +250,10 @@ task diff_sample_actual(r: DiffReport, k: int) -> int { give back diff_get_int(r
 
 -- mismatch_pixels / total_pixels * 100, rounded to 3 decimals ("0.258").
 task diff_mismatch_percent_text(r: DiffReport) -> word {
+    -- Two empty images that match have nothing wrong: 0%. An empty actual
+    -- against a non-empty golden is a dimension mismatch: 100%.
     pilot mut milli = 100000
+    if r.total_pixels == 0 and r.dims_match { milli = 0 }
     if r.total_pixels > 0 {
         milli = (r.mismatch_pixels * 100000 + r.total_pixels / 2) / r.total_pixels
     }
@@ -352,6 +371,17 @@ task diff_heatmap(actual: Image, expected: Image, tol: int) -> Image {
         pilot mut h = actual.h
         if expected.w > w { w = expected.w }
         if expected.h > h { h = expected.h }
+        -- The union of two in-limit sizes can pass the PNG limit (16384x2
+        -- vs 2x16384); fall back to the larger of the two so the heatmap
+        -- can always be written. It is solid magenta either way.
+        if w * h * IMAGE_BPP > PNG_MAX_DECODED_BYTES {
+            w = actual.w
+            h = actual.h
+            if expected.w * expected.h > w * h {
+                w = expected.w
+                h = expected.h
+            }
+        }
         pilot n = w * h
         pilot mut px = ByteBuffer::with_capacity(n * IMAGE_BPP + 1)
         repeat n times {
