@@ -287,9 +287,69 @@ task percent_setter_reruns_parent() -> void {
     test_assert("re-placed at the end", node_x(t, a) == 150.0)
 }
 
+-- CROSS_START Row > card (fixed 100x60) > inner (fixed 80x40) > "Ab" (ascent
+-- 12). Nobody reads the baselines yet, so a new ascent of 24 relayouts the
+-- inner box alone. The baselines it forwards must still be refreshed: once
+-- the Row aligns baselines, the sibling text (ascent 12) sits at 24 - 12.
+task forwarded_baseline_refreshes() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_START)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 60.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot inner = add_box(t, card)
+    box_set_size(t, inner, 80.0, 40.0)
+    node_set_align(t, inner, -1.0, -1.0)
+    pilot tx = add_text(t, inner, "Ab")
+    pilot x = add_text(t, row, "x")
+    layout_root(t, root, 400.0, 100.0)
+    reset_layout_counts(t)
+    text_set_metrics(t, tx, 8.0, 30.0, 24.0)
+    test_assert_int("only the inner box ran", 1, flush_layout(t))
+    test_assert_int("card not laid out", 0, node_layout_count(t, card))
+    test_assert("inner baseline 24", node_baseline(t, inner) == 24.0)
+    test_assert("card forwards 24", node_baseline(t, card) == 24.0)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    flush_layout(t)
+    test_assert("x follows the forwarded baseline", node_y(t, x) == 12.0)
+}
+
+-- A baseline Row reads the card's baseline, which comes from its text. The
+-- card also overlays an empty fixed box in front of the text; that box is a
+-- boundary outside the baseline chain. When it gains a text of its own
+-- (ascent 24), it becomes the card's first baseline and the Row must re-run.
+task new_baseline_source_reruns_row() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 60.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot front = add_box(t, card)
+    box_set_size(t, front, 80.0, 40.0)
+    node_set_align(t, front, -1.0, -1.0)
+    add_text(t, card, "Ab")
+    pilot x = add_text(t, row, "x")
+    layout_root(t, root, 400.0, 100.0)
+    test_assert("x at 0", node_y(t, x) == 0.0)
+    pilot tx = add_text(t, front, "Cd")
+    text_set_metrics(t, tx, 8.0, 30.0, 24.0)
+    flush_layout(t)
+    test_assert("card baseline 24", node_baseline(t, card) == 24.0)
+    test_assert("x follows the new source", node_y(t, x) == 12.0)
+    test_assert_int("nothing left queued", 0, dirty_boundary_count())
+}
+
 task main() {
     sizing_setters_rerun_parent()
     percent_setter_reruns_parent()
+    forwarded_baseline_refreshes()
+    new_baseline_source_reruns_row()
     baseline_reaches_past_boundary()
     proof_fixed_card()
     climbs_to_root()

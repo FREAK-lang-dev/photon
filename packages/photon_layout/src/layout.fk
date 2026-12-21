@@ -20,7 +20,7 @@
 --   or a ScrollViewport bounded on both axes).
 
 use photon_core::{f_infinity, handle_index, handle_gen, slot_contains, handle_text}
-use self::tree::{LayoutTree, NODE_NULL, IDX_MASK, KIND_BOX, KIND_FLEX, KIND_STACK, KIND_WRAP, KIND_TEXT, KIND_SCROLL, FLAG_DIRTY_LAYOUT, FLAG_DIRTY_PAINT, FLAG_BOUNDARY, FLAG_LAID_OUT, FLAG_BASELINE_USED, DIM_PX, DIM_PERCENT, AXIS_H, AXIS_V, AXIS_BOTH, MAIN_START, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_START, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MAX, FIT_TIGHT, POS_LEFT, POS_TOP, POS_RIGHT, POS_BOTTOM, POS_WIDTH, POS_HEIGHT, g_inf, ln_self, ln_parent, ln_first, ln_next, ln_count, ln_depth, ln_kind, ln_flags, ln_layout_count, lc_min_w, lc_max_w, lc_min_h, lc_max_h, lc_uses, sz_w, sz_h, off_x, off_y, bl, ow, oh, obl, bl_src, cf_w_kind, cf_w, cf_h_kind, cf_h, cf_min_w, cf_max_w, cf_min_h, cf_max_h, cf_aspect, pad_t, pad_r, pad_b, pad_l, mar_t, mar_r, mar_b, mar_l, al_set, al_x, al_y, fx_dir, fx_main_align, fx_cross_align, fx_main_size, fx_gap, wr_run_spacing, wr_run_align, fc_grow, fc_shrink, fc_fit, wr_start, wr_rm, wr_rc, wr_rn, ps_mask, ps_l, ps_t, ps_r, ps_b, ps_w, ps_h, tx_text, tx_measurer, tx_adv, tx_line_h, tx_ascent, tx_max_lines, tx_rev, tx_c_rev, tx_c_maxw, tx_c_w, tx_c_h, tx_c_lines, tx_measure_count, sc_axis, sc_x, sc_y, sc_cw, sc_ch, sc_fill, dirty_q}
+use self::tree::{LayoutTree, NODE_NULL, IDX_MASK, KIND_BOX, KIND_FLEX, KIND_STACK, KIND_WRAP, KIND_TEXT, KIND_SCROLL, FLAG_DIRTY_LAYOUT, FLAG_DIRTY_PAINT, FLAG_BOUNDARY, FLAG_LAID_OUT, FLAG_BASELINE_USED, DIM_PX, DIM_PERCENT, AXIS_H, AXIS_V, AXIS_BOTH, MAIN_START, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_START, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MAX, FIT_TIGHT, POS_LEFT, POS_TOP, POS_RIGHT, POS_BOTTOM, POS_WIDTH, POS_HEIGHT, g_inf, ln_self, ln_parent, ln_first, ln_next, ln_count, ln_depth, ln_kind, ln_flags, ln_layout_count, lc_min_w, lc_max_w, lc_min_h, lc_max_h, lc_uses, sz_w, sz_h, off_x, off_y, bl, ow, oh, obl, bl_src, cf_w_kind, cf_w, cf_h_kind, cf_h, cf_min_w, cf_max_w, cf_min_h, cf_max_h, cf_aspect, pad_t, pad_r, pad_b, pad_l, mar_t, mar_r, mar_b, mar_l, al_set, al_x, al_y, fx_dir, fx_main_align, fx_cross_align, fx_main_size, fx_gap, wr_run_spacing, wr_run_align, fc_grow, fc_shrink, fc_fit, wr_start, wr_rm, wr_rc, wr_rn, ps_mask, ps_l, ps_t, ps_r, ps_b, ps_w, ps_h, tx_text, tx_measurer, tx_adv, tx_line_h, tx_ascent, tx_max_lines, tx_rev, tx_c_rev, tx_c_maxw, tx_c_w, tx_c_h, tx_c_lines, tx_measure_count, sc_axis, sc_x, sc_y, sc_cw, sc_ch, sc_fill, dirty_q, mark_idx}
 use self::measure::{text_measure_dispatch, measured_w, measured_h, measured_lines}
 
 -- Flag set when the last perform found the node sized by its parent.
@@ -1003,11 +1003,67 @@ task layout_root_with(t: LayoutTree, root: int, mnw: num, mxw: num, mnh: num, mx
     flush_layout(t)
 }
 
+-- Pick container pi's baseline from its placed children, by the same rule as
+-- its perform_* task. Writes bl / bl_src; the other kinds have no baseline.
+task pick_baseline(pi: int) -> void {
+    pilot kind = ln_kind[pi]
+    if kind != KIND_BOX and kind != KIND_STACK and kind != KIND_FLEX { give back }
+    -- A Row takes its topmost baseline, everything else its first.
+    pilot topmost = kind == KIND_FLEX and fx_dir[pi] == AXIS_H
+    pilot mut base = -1.0
+    pilot mut src = -1
+    pilot mut c = ln_first[pi]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        pilot floating = kind == KIND_STACK and ps_mask[ci] != 0
+        if obl[ci] >= 0.0 and not floating {
+            pilot b = off_y[ci] - mar_t[ci] + obl[ci]
+            if base < 0.0 or (topmost and b < base) {
+                base = b
+                src = ci
+            }
+        }
+        c = ln_next[ci]
+    }
+    bl[pi] = base
+    bl_src[pi] = src
+}
+
+-- Boundary i was laid out on its own and its baseline moved. No ancestor
+-- moves or resizes for that, but the ones that forward a baseline cached the
+-- old one: refresh them upwards until one is unaffected. If a baseline-
+-- aligned Row had read such an ancestor (i was not its source, or the mark
+-- would have climbed), that Row is queued.
+task baseline_changed(i: int) -> void {
+    pilot mut cur = i
+    repeat while true {
+        pilot p = ln_parent[cur]
+        if p == 0 { give back }
+        pilot pi = p & IDX_MASK
+        pilot old = bl[pi]
+        pick_baseline(pi)
+        pilot moved = bl[pi] - old
+        if moved <= LAYOUT_EPS and moved >= 0.0 - LAYOUT_EPS { give back }
+        if bl[pi] >= 0.0 { obl[pi] = bl[pi] + mar_t[pi] } else { obl[pi] = -1.0 }
+        if (ln_flags[pi] & FLAG_BASELINE_USED) != 0 {
+            mark_idx(pi)
+            give back
+        }
+        cur = pi
+    }
+}
+
 -- docs/04 §4.3: relayout dirty boundaries top-down (ascending depth), each
--- with its cached constraints. Returns how many boundaries ran.
+-- with its cached constraints. Returns how many boundaries ran. A pass can
+-- queue a shallower boundary (baseline_changed), so go on until none is left.
 task flush_layout(t: LayoutTree) -> int {
+    pilot mut ran = 0
+    repeat while dirty_q.length() > 0 { ran += flush_pass(t) }
+    give back ran
+}
+
+task flush_pass(t: LayoutTree) -> int {
     pilot n = dirty_q.length()
-    if n == 0 { give back 0 }
     pilot mut q: List<int> = []
     pilot mut d: List<int> = []
     for each k in 0..n {
@@ -1046,7 +1102,9 @@ task flush_layout(t: LayoutTree) -> int {
                 -- changed was not clamped, and one that did not keeps its box.
                 if sz_w[i] != old_w { ow[i] = sz_w[i] + mar_l[i] + mar_r[i] }
                 if sz_h[i] != old_h { oh[i] = sz_h[i] + mar_t[i] + mar_b[i] }
+                pilot old_obl = obl[i]
                 if bl[i] >= 0.0 { obl[i] = bl[i] + mar_t[i] } else { obl[i] = -1.0 }
+                if obl[i] != old_obl { baseline_changed(i) }
                 pilot p = ln_parent[i]
                 if p != 0 and ln_kind[p & IDX_MASK] == KIND_SCROLL { scroll_refresh(p & IDX_MASK) }
                 ran += 1
