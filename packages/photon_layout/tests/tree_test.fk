@@ -191,6 +191,19 @@ task mutate_then_relayout() -> void {
     test_assert_word("dump of a stale id is empty", "", dump_ascii(t, a))
 }
 
+-- The add_* helpers create nothing under a stale parent.
+task add_under_stale_parent() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot dead = add_box(t, root)
+    destroy_subtree(t, dead)
+    pilot live = layout_live_count(t)
+    test_assert_int("add_box refuses", NODE_NULL, add_box(t, dead))
+    test_assert_int("add_sized refuses", NODE_NULL, add_sized(t, dead, 10.0, 10.0))
+    test_assert_int("add_text refuses", NODE_NULL, add_text(t, dead, "x"))
+    test_assert_int("no node leaked", live, layout_live_count(t))
+}
+
 -- A detached child laid out as a root sits at the origin, not at the offset
 -- its old parent gave it (both root drivers).
 task detached_root_at_origin() -> void {
@@ -214,6 +227,7 @@ task detached_root_at_origin() -> void {
 }
 
 task main() {
+    add_under_stale_parent()
     detached_root_at_origin()
     links()
     refusals()

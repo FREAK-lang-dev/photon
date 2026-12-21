@@ -1411,14 +1411,17 @@ task scroll_new(t: LayoutTree, axis: int) -> int {
     give back id
 }
 
--- Create a node and append it in one step (returns the new id).
+-- Create a node and append it in one step. Returns the new id, or NODE_NULL
+-- (creating nothing) when `parent` is stale.
 task add_box(t: LayoutTree, parent: int) -> int {
+    if not slot_contains(t.slots, parent) { give back NODE_NULL }
     pilot id = box_new(t)
     append_child(t, parent, id)
     give back id
 }
 
 task add_sized(t: LayoutTree, parent: int, w: num, h: num) -> int {
+    if not slot_contains(t.slots, parent) { give back NODE_NULL }
     pilot id = box_new(t)
     box_set_size(t, id, w, h)
     append_child(t, parent, id)
@@ -1426,6 +1429,7 @@ task add_sized(t: LayoutTree, parent: int, w: num, h: num) -> int {
 }
 
 task add_text(t: LayoutTree, parent: int, s: word) -> int {
+    if not slot_contains(t.slots, parent) { give back NODE_NULL }
     pilot id = text_new(t, s)
     append_child(t, parent, id)
     give back id
