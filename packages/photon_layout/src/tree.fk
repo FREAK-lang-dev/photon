@@ -1038,12 +1038,16 @@ task node_name(t: LayoutTree, id: int) -> word {
     give back ln_name[handle_index(id)]
 }
 
+-- Sizing config decides the node's own size, and with it whether the node is
+-- a boundary at all: the old boundary must not absorb the change, so these
+-- setters re-run the parent too.
+
 task box_set_width(t: LayoutTree, id: int, w: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_w_kind[i] = DIM_PX
     cf_w[i] = san_len(w)
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 task box_set_height(t: LayoutTree, id: int, h: num) -> void {
@@ -1051,7 +1055,7 @@ task box_set_height(t: LayoutTree, id: int, h: num) -> void {
     pilot i = handle_index(id)
     cf_h_kind[i] = DIM_PX
     cf_h[i] = san_len(h)
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 task box_set_size(t: LayoutTree, id: int, w: num, h: num) -> void {
@@ -1065,7 +1069,7 @@ task box_set_width_percent(t: LayoutTree, id: int, p: num) -> void {
     pilot i = handle_index(id)
     cf_w_kind[i] = DIM_PERCENT
     cf_w[i] = san_len(p)
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 task box_set_height_percent(t: LayoutTree, id: int, p: num) -> void {
@@ -1073,21 +1077,21 @@ task box_set_height_percent(t: LayoutTree, id: int, p: num) -> void {
     pilot i = handle_index(id)
     cf_h_kind[i] = DIM_PERCENT
     cf_h[i] = san_len(p)
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 task box_set_width_auto(t: LayoutTree, id: int) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_w_kind[i] = DIM_AUTO
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 task box_set_height_auto(t: LayoutTree, id: int) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_h_kind[i] = DIM_AUTO
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 -- min/max size limits (pass layout_inf() for "no max").
@@ -1098,7 +1102,7 @@ task box_set_limits(t: LayoutTree, id: int, min_w: num, max_w: num, min_h: num, 
     cf_max_w[i] = san_max(cf_min_w[i], max_w)
     cf_min_h[i] = san_len(min_h)
     cf_max_h[i] = san_max(cf_min_h[i], max_h)
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 -- width / height ratio; 0 clears it.
@@ -1106,7 +1110,7 @@ task box_set_aspect_ratio(t: LayoutTree, id: int, r: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
     cf_aspect[i] = san_len(r)
-    mark_idx(i)
+    mark_parent_data(t, id)
 }
 
 task node_set_padding(t: LayoutTree, id: int, top: num, right: num, bottom: num, left: num) -> void {

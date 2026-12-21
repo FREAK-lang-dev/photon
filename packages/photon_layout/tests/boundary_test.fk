@@ -1,7 +1,7 @@
 -- Relayout boundaries and incremental flushing (docs/04 §4, Gate 1D).
 use std::test::{test_assert, test_assert_int}
 use photon_core::{handle_make}
-use self::tree::{LayoutTree, flex_set_cross_align, text_set_metrics, CROSS_BASELINE, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, stack_new, append_child, box_set_size, node_set_align, flex_set_gap, text_set, node_child_at, destroy_subtree, positioned_left, positioned_top, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, node_needs_layout, node_relayout_boundary, dirty_boundary_count, mark_needs_layout, node_width, node_height, node_y, text_measure_count}
+use self::tree::{LayoutTree, box_set_width, box_set_width_percent, box_set_width_auto, box_set_limits, box_set_aspect_ratio, box_set_height, flex_set_cross_align, text_set_metrics, CROSS_BASELINE, CROSS_START, CROSS_END, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, stack_new, append_child, box_set_size, node_set_align, flex_set_gap, text_set, node_child_at, destroy_subtree, positioned_left, positioned_top, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, node_needs_layout, node_relayout_boundary, dirty_boundary_count, mark_needs_layout, node_width, node_height, node_x, node_y, node_baseline, text_measure_count}
 use self::layout::{layout_root, flush_layout}
 use self::dump::{layout_snapshot_matches}
 
@@ -237,7 +237,59 @@ task baseline_reaches_past_boundary() -> void {
     test_assert("x follows the new baseline", node_y(t, x) == 12.0)
 }
 
+-- Row (unbounded main axis) of `a` and a 20x10 sibling `b`; b.x == a's width.
+-- A fixed-size Box is a boundary (sized by its own config), so every setter
+-- that changes that config must re-run the parent, not just the Box.
+task expect_sibling_at(t: LayoutTree, b: int, x: num, name: word) -> void {
+    flush_layout(t)
+    test_assert(name, node_x(t, b) == x)
+}
+
+task sizing_setters_rerun_parent() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 10.0, 10.0)
+    pilot b = add_sized(t, row, 20.0, 10.0)
+    layout_root(t, root, 200.0, 100.0)
+    test_assert("a is a boundary", node_is_boundary(t, a))
+    test_assert("b starts at 10", node_x(t, b) == 10.0)
+    box_set_width(t, a, 30.0)
+    expect_sibling_at(t, b, 30.0, "width 30 moves the sibling")
+    box_set_aspect_ratio(t, a, 2.0)
+    box_set_limits(t, a, 0.0, 80.0, 0.0, 100.0)
+    box_set_width_auto(t, a)
+    -- auto width: limits 0..80, height 10 is tight -> 80 wide, clamped by
+    -- the aspect ratio to 10 * 2 = 20
+    expect_sibling_at(t, b, 20.0, "aspect ratio moves the sibling")
+    box_set_height(t, a, 15.0)
+    expect_sibling_at(t, b, 30.0, "height through the ratio moves the sibling")
+    box_set_aspect_ratio(t, a, 0.0)
+    box_set_limits(t, a, 45.0, 45.0, 0.0, 100.0)
+    expect_sibling_at(t, b, 45.0, "limits move the sibling")
+}
+
+-- Column cross axis: a percent width is resolved against the column's 200;
+-- the centred column re-places the box when its share changes.
+task percent_setter_reruns_parent() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_cross_align(t, col, CROSS_END)
+    pilot a = add_sized(t, col, 10.0, 10.0)
+    layout_root(t, root, 200.0, 100.0)
+    test_assert("fixed box at the end", node_x(t, a) == 190.0)
+    box_set_width_percent(t, a, 25.0)
+    flush_layout(t)
+    test_assert("25 percent of 200", node_width(t, a) == 50.0)
+    test_assert("re-placed at the end", node_x(t, a) == 150.0)
+}
+
 task main() {
+    sizing_setters_rerun_parent()
+    percent_setter_reruns_parent()
     baseline_reaches_past_boundary()
     proof_fixed_card()
     climbs_to_root()
