@@ -3,7 +3,7 @@
 -- Fixed-size boxes are always relayout boundaries ([B]): their own tight
 -- size makes them sized-by-parent.
 use std::test::{test_assert, test_assert_int}
-use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, append_child, box_set_width, box_set_height, node_set_align, node_set_padding_all, node_set_margin, flex_set_main_align, flex_set_cross_align, flex_set_main_size, flex_set_gap, flex_child_set_grow, flex_child_set_shrink, text_set_metrics, box_set_aspect_ratio, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MIN, FIT_TIGHT, FIT_LOOSE}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, append_child, box_set_width, box_set_height, node_set_align, node_set_padding_all, node_set_margin, flex_set_main_align, flex_set_cross_align, flex_set_main_size, flex_set_gap, flex_child_set_grow, flex_child_set_shrink, text_set_metrics, node_width, node_x, box_set_aspect_ratio, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MIN, FIT_TIGHT, FIT_LOOSE}
 use self::layout::{layout_root}
 use photon_core::{handle_make}
 use self::dump::{layout_snapshot_matches}
@@ -228,6 +228,46 @@ task shrink_weighted() -> void {
     snap("row shrink weighted", t, root, "[0:1] Box [B] c=(300..300, 50..50) -> sz=(300.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(300..300, 50..50) -> sz=(300.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(175..175, 0..50) -> sz=(175.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(75..75, 0..50) -> sz=(75.0, 20.0) @(175.0, 0.0)\n" + "    [4:1] Box [B] c=(0..inf, 0..50) -> sz=(50.0, 20.0) @(250.0, 0.0)\n")
 }
 
+-- A child that would shrink below 0 freezes at 0 and its unmet share goes
+-- to the others (CSS flex): 100 (shrink 4) and 100 (shrink 1) in 50. Overflow
+-- 150, weights 400 and 100: a gives back 120 > 100, freezes at 0; the other
+-- 50 comes out of b -> 50.
+task shrink_past_zero() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, a, 4.0)
+    pilot b = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, b, 1.0)
+    layout_root(t, root, 50.0, 50.0)
+    snap("row shrink past zero", t, root, "[0:1] Box [B] c=(50..50, 50..50) -> sz=(50.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(50..50, 50..50) -> sz=(50.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..0, 0..50) -> sz=(0.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(50..50, 0..50) -> sz=(50.0, 20.0) @(0.0, 0.0)\n")
+}
+
+-- Freezing cascades: 100 (shrink 8), 100 (shrink 3), 100 (shrink 1) and a
+-- rigid 10 in 70. Overflow 240, weights 1200: ratio 0.2 freezes only the
+-- first (0.2 * 8 > 1). Then 140 over 400 = 0.35 freezes the second
+-- (0.35 * 3 > 1). Then 40 over 100 = 0.4 -> the third ends at 60.
+task shrink_cascade() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, a, 8.0)
+    pilot b = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, b, 3.0)
+    pilot c = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, c, 1.0)
+    pilot r = add_sized(t, row, 10.0, 20.0)
+    layout_root(t, root, 70.0, 50.0)
+    test_assert("first frozen at 0", node_width(t, a) == 0.0)
+    test_assert("second frozen at 0", node_width(t, b) == 0.0)
+    test_assert("third takes the rest", node_width(t, c) == 60.0)
+    test_assert("rigid child ends at the edge", node_x(t, r) == 60.0)
+}
+
 -- Baseline row: "Ab" (16x16, ascent 12), "Big" (adv 16, line 32, ascent 24 ->
 -- 48x32), box 20x10 (no baseline: its bottom). max ascent 24 -> y = 12, 0, 14.
 task baseline_row() -> void {
@@ -326,6 +366,8 @@ task main() {
     column_grow()
     column_cross_center()
     column_main_end()
+    shrink_past_zero()
+    shrink_cascade()
     shrink_even()
     shrink_weighted()
     baseline_row()

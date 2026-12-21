@@ -66,7 +66,8 @@ change. Every node counts its layouts (`node_layout_count`) for tests.
 * Margin works on every node (the parent offers deflated constraints and
   sees size + margin). Padding works on every kind except ScrollViewport.
 * `flex_shrink` defaults to 0 (Flutter: rigid); a positive factor gives
-  back overflow weighted by `shrink * natural main size` (CSS).
+  back overflow weighted by `shrink * natural main size` (CSS). A child that
+  reaches 0 freezes there and the others absorb the rest.
 * Baseline: TextLeaf = first-line ascent; Box/Stack = first child with one;
   Row = max ascent when baseline-aligned, else the highest child baseline;
   Column = first child with one. A child with no baseline aligns its

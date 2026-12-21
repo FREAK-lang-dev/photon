@@ -443,6 +443,42 @@ task flex_layout_child(ci: int, horiz: bool, mlo: num, mhi: num, clo: num, chi: 
     }
 }
 
+-- How much a child gives back per unit of `flex_shrink * natural size`, so
+-- that the children together absorb `overflow`. A child with
+-- `ratio * shrink >= 1` would go below 0: it freezes at 0, and the overflow
+-- it could not absorb is spread over the rest (CSS flex "resolve flexible
+-- lengths"). The ratio only grows from round to round, so the frozen set
+-- only grows and the loop ends after at most one round per child.
+task shrink_ratio(i: int, horiz: bool, overflow: num, weight: num) -> num {
+    pilot mut ratio = overflow / weight
+    pilot mut frozen = 0
+    repeat while true {
+        pilot mut left = overflow
+        pilot mut live = 0.0
+        pilot mut k = 0
+        pilot mut c = ln_first[i]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            pilot s = fc_shrink[ci]
+            if s > 0.0 and not (fc_grow[ci] > 0.0) {
+                pilot mut cm = oh[ci]
+                if horiz { cm = ow[ci] }
+                if ratio * s >= 1.0 {
+                    left = left - cm
+                    k += 1
+                } else {
+                    live = live + s * cm
+                }
+            }
+            c = ln_next[ci]
+        }
+        if k == frozen or not (live > 0.0) { give back ratio }
+        frozen = k
+        ratio = left / live
+    }
+    give back ratio
+}
+
 task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
     pilot horiz = fx_dir[i] == AXIS_H
     pilot mut mmin = mnw
@@ -490,7 +526,7 @@ task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
     }
     -- Shrink: give an overflow back from children with flex_shrink > 0.
     if bounded and shrink_w > 0.0 and allocated + total_gaps > mmax + LAYOUT_EPS {
-        pilot overflow = allocated + total_gaps - mmax
+        pilot ratio = shrink_ratio(i, horiz, allocated + total_gaps - mmax, shrink_w)
         allocated = 0.0
         c = ln_first[i]
         repeat while c != 0 {
@@ -500,7 +536,7 @@ task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
                 if horiz { cm = ow[ci] }
                 pilot s = fc_shrink[ci]
                 if s > 0.0 {
-                    pilot target = maxn(0.0, cm - overflow * (s * cm) / shrink_w)
+                    pilot target = maxn(0.0, cm - ratio * s * cm)
                     flex_layout_child(ci, horiz, target, target, ccl, cch)
                     if horiz { cm = ow[ci] } else { cm = oh[ci] }
                 }
