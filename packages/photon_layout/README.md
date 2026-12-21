@@ -43,7 +43,7 @@ say dump_ascii(t, root)
 * **Wrap**: runs along either axis with spacing, run spacing, alignment
   within a run, run alignment and cross alignment.
 * **TextLeaf**: height-for-width through the measurer seam, cached on
-  (text revision, width quantized to 1/64 dp).
+  (text revision, exact max width).
 * **ScrollViewport** (V, H or both): unbounded content along the scroll
   axis, tight across it, `scroll_offset` clamped to the content,
   `content_size` recorded; scrolling is paint-only (no relayout).

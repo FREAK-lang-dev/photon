@@ -818,18 +818,13 @@ task perform_wrap(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
 
 -- ------------------------------------------------------------ TextLeaf (§5.5)
 
--- Measure-cache key: width quantized down to 1/64 dp (unbounded stays +inf).
-task quantize_w(w: num) -> num {
-    if w == g_inf { give back w }
-    give back math::floor(w * 64.0) / 64.0
-}
-
 task perform_text(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
-    pilot q = quantize_w(mxw)
-    if tx_c_rev[i] != tx_rev[i] or tx_c_maxw[i] != q {
-        text_measure_dispatch(tx_measurer[i], tx_text[i], tx_adv[i], tx_line_h[i], q, tx_max_lines[i])
+    -- Keyed on the exact width: two widths however close can sit on either
+    -- side of a line-break threshold.
+    if tx_c_rev[i] != tx_rev[i] or tx_c_maxw[i] != mxw {
+        text_measure_dispatch(tx_measurer[i], tx_text[i], tx_adv[i], tx_line_h[i], mxw, tx_max_lines[i])
         tx_c_rev[i] = tx_rev[i]
-        tx_c_maxw[i] = q
+        tx_c_maxw[i] = mxw
         tx_c_w[i] = measured_w()
         tx_c_h[i] = measured_h()
         tx_c_lines[i] = measured_lines()

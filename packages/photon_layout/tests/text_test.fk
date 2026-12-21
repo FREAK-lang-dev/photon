@@ -127,6 +127,23 @@ task dump_truncates() -> void {
     snap("text dump truncates", one_text("the quick brown fox jumps", 400.0, 100.0), first_id(), head("400", "100") + "  [1:1] TextLeaf(\"the quick brown fox j...\") c=(0..400, 0..100) -> sz=(200.0, 16.0) @(0.0, 0.0)\n")
 }
 
+-- The wrap width is the exact constraint. "a b" at 8.1 per character is
+-- 24.3 wide, so it fits a 24.3 line even though 24.3 is not a multiple of
+-- 1/64; 24.297 (same 1/64 bucket) is too narrow and wraps to two lines.
+task exact_wrap_width() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot tx = add_text(t, root, "a b")
+    text_set_metrics(t, tx, 8.1, 16.0, 12.0)
+    layout_root(t, root, 24.3, 100.0)
+    test_assert_int("fits its exact width", 1, text_line_count(t, tx))
+    layout_root(t, root, 24.297, 100.0)
+    test_assert_int("wraps just below it", 2, text_line_count(t, tx))
+    layout_root(t, root, 24.3, 100.0)
+    test_assert_int("fits again", 1, text_line_count(t, tx))
+}
+
 -- Measurer unit checks (no tree).
 task measurer_units() -> void {
     -- spaces at a wrap point are dropped; "ab cd" in 20 -> two lines of 16
@@ -146,6 +163,7 @@ task measurer_units() -> void {
 }
 
 task main() {
+    exact_wrap_width()
     reflow()
     hard_break()
     max_lines()
