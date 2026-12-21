@@ -1037,9 +1037,15 @@ task flush_layout(t: LayoutTree) -> int {
             pilot i = h & IDX_MASK
             pilot f = ln_flags[i]
             if (f & FLAG_DIRTY_LAYOUT) != 0 and (f & FLAG_BOUNDARY) != 0 and (f & FLAG_LAID_OUT) != 0 {
+                pilot old_w = sz_w[i]
+                pilot old_h = sz_h[i]
                 layout_node(i, lc_min_w[i], lc_max_w[i], lc_min_h[i], lc_max_h[i], lc_uses[i] == 1)
-                ow[i] = sz_w[i] + mar_l[i] + mar_r[i]
-                oh[i] = sz_h[i] + mar_t[i] + mar_b[i]
+                -- layout_child clamps the margin box to what the parent
+                -- offered. That clamp only bites when the margins eat the
+                -- whole offer, which pins the inner size at 0: a size that
+                -- changed was not clamped, and one that did not keeps its box.
+                if sz_w[i] != old_w { ow[i] = sz_w[i] + mar_l[i] + mar_r[i] }
+                if sz_h[i] != old_h { oh[i] = sz_h[i] + mar_t[i] + mar_b[i] }
                 if bl[i] >= 0.0 { obl[i] = bl[i] + mar_t[i] } else { obl[i] = -1.0 }
                 pilot p = ln_parent[i]
                 if p != 0 and ln_kind[p & IDX_MASK] == KIND_SCROLL { scroll_refresh(p & IDX_MASK) }

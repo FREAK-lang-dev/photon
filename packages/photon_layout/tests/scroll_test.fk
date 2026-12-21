@@ -196,8 +196,31 @@ task nan_offset_is_zero() -> void {
     test_assert("infinite offset clamps to the end", scroll_offset_y(t, sc) == 100.0)
 }
 
+-- Margins wider than the viewport: the content's margin box is clamped to
+-- the 100 it was offered. A flush of the content alone must report the same
+-- content width as the full layout did.
+task flush_keeps_margin_clamp() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, root, sc)
+    pilot content = add_box(t, sc)
+    node_set_margin(t, content, 5.0, 60.0, 5.0, 60.0)
+    pilot tall = add_sized(t, content, 10.0, 40.0)
+    layout_root(t, root, 100.0, 100.0)
+    test_assert("content width is the viewport's", scroll_content_w(t, sc) == 100.0)
+    test_assert("content height 40 + 10", scroll_content_h(t, sc) == 50.0)
+    box_set_height(t, tall, 70.0)
+    reset_layout_counts(t)
+    test_assert_int("the content ran alone", 1, flush_layout(t))
+    test_assert_int("viewport not laid out", 0, node_layout_count(t, sc))
+    test_assert("same content width after a flush", scroll_content_w(t, sc) == 100.0)
+    test_assert("content height 70 + 10", scroll_content_h(t, sc) == 80.0)
+}
+
 task main() {
     nan_offset_is_zero()
+    flush_keeps_margin_clamp()
     vertical_unbounded_content()
     offset_clamps()
     negative_offset_clamps()
