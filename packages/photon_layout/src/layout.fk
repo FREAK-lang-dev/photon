@@ -974,6 +974,16 @@ task scroll_set_offset(t: LayoutTree, id: int, x: num, y: num) -> void {
 
 -- ------------------------------------------------------------ drivers
 
+-- A root has no parent to place it: it sits at the origin with no margin,
+-- also when an earlier parent had put it somewhere else.
+task settle_root(i: int) -> void {
+    ow[i] = sz_w[i]
+    oh[i] = sz_h[i]
+    obl[i] = bl[i]
+    off_x[i] = 0.0
+    off_y[i] = 0.0
+}
+
 -- Lay out the tree under `root` with tight (w, h) (the window), then flush
 -- any other dirty boundaries. Clean subtrees with unchanged constraints are
 -- skipped in O(1), so calling this every frame is cheap.
@@ -981,9 +991,7 @@ task layout_root(t: LayoutTree, root: int, w: num, h: num) -> void {
     if not slot_contains(t.slots, root) { give back }
     pilot i = handle_index(root)
     layout_node(i, w, w, h, h, true)
-    ow[i] = sz_w[i]
-    oh[i] = sz_h[i]
-    obl[i] = bl[i]
+    settle_root(i)
     flush_layout(t)
 }
 
@@ -991,9 +999,7 @@ task layout_root_with(t: LayoutTree, root: int, mnw: num, mxw: num, mnh: num, mx
     if not slot_contains(t.slots, root) { give back }
     pilot i = handle_index(root)
     layout_node(i, mnw, mxw, mnh, mxh, true)
-    ow[i] = sz_w[i]
-    oh[i] = sz_h[i]
-    obl[i] = bl[i]
+    settle_root(i)
     flush_layout(t)
 }
 

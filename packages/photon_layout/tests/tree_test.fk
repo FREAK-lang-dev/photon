@@ -191,7 +191,30 @@ task mutate_then_relayout() -> void {
     test_assert_word("dump of a stale id is empty", "", dump_ascii(t, a))
 }
 
+-- A detached child laid out as a root sits at the origin, not at the offset
+-- its old parent gave it (both root drivers).
+task detached_root_at_origin() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    add_sized(t, row, 30.0, 10.0)
+    pilot b = add_sized(t, row, 20.0, 10.0)
+    node_set_padding(t, row, 7.0, 0.0, 0.0, 0.0)
+    layout_root(t, root, 100.0, 50.0)
+    test_assert("placed by the row", node_x(t, b) == 30.0 and node_y(t, b) == 7.0)
+    node_detach(t, b)
+    layout_root(t, b, 40.0, 40.0)
+    test_assert("layout_root resets", node_x(t, b) == 0.0 and node_y(t, b) == 0.0)
+    append_child(t, row, b)
+    layout_root(t, root, 100.0, 50.0)
+    node_detach(t, b)
+    layout_root_with(t, b, 0.0, 40.0, 0.0, 40.0)
+    test_assert("layout_root_with resets", node_x(t, b) == 0.0 and node_y(t, b) == 0.0)
+}
+
 task main() {
+    detached_root_at_origin()
     links()
     refusals()
     depths()
