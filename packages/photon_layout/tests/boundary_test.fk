@@ -317,6 +317,31 @@ task forwarded_baseline_refreshes() -> void {
     test_assert("x follows the forwarded baseline", node_y(t, x) == 12.0)
 }
 
+-- The same tree, but the ascent creeps up by less than LAYOUT_EPS per flush.
+-- The forwarded baseline must follow the sum, not stay at the first value.
+task tiny_baseline_moves_add_up() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_START)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 60.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot inner = add_box(t, card)
+    box_set_size(t, inner, 80.0, 40.0)
+    node_set_align(t, inner, -1.0, -1.0)
+    pilot tx = add_text(t, inner, "Ab")
+    layout_root(t, root, 400.0, 100.0)
+    pilot step = 0.00006103515625
+    for each k in 1..201 {
+        text_set_metrics(t, tx, 8.0, 16.0, 12.0 + step * k.to_num())
+        flush_layout(t)
+    }
+    pilot off = node_baseline(t, row) - (12.0 + step * 200.0)
+    test_assert("the row forwards the summed drift", off <= 0.0002 and off >= 0.0 - 0.0002)
+}
+
 -- A baseline Row reads the card's baseline, which comes from its text. The
 -- card also overlays an empty fixed box in front of the text; that box is a
 -- boundary outside the baseline chain. When it gains a text of its own
@@ -349,6 +374,7 @@ task main() {
     sizing_setters_rerun_parent()
     percent_setter_reruns_parent()
     forwarded_baseline_refreshes()
+    tiny_baseline_moves_add_up()
     new_baseline_source_reruns_row()
     baseline_reaches_past_boundary()
     proof_fixed_card()

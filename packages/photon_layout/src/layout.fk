@@ -1040,11 +1040,14 @@ task baseline_changed(i: int) -> void {
         pilot p = ln_parent[cur]
         if p == 0 { give back }
         pilot pi = p & IDX_MASK
-        pilot old = bl[pi]
         pick_baseline(pi)
-        pilot moved = bl[pi] - old
+        pilot mut next = -1.0
+        if bl[pi] >= 0.0 { next = bl[pi] + mar_t[pi] }
+        -- Compare with the value handed on last time, not with the previous
+        -- bl: moves too small to forward would otherwise never add up.
+        pilot moved = next - obl[pi]
         if moved <= LAYOUT_EPS and moved >= 0.0 - LAYOUT_EPS { give back }
-        if bl[pi] >= 0.0 { obl[pi] = bl[pi] + mar_t[pi] } else { obl[pi] = -1.0 }
+        obl[pi] = next
         if (ln_flags[pi] & FLAG_BASELINE_USED) != 0 {
             mark_idx(pi)
             give back
