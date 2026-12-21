@@ -2,7 +2,8 @@
 -- unbounded along the scroll axis and tight across it; the viewport fills
 -- its bounded parent; the offset clamps to [0, content - viewport].
 use std::test::{test_assert, test_assert_int}
-use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, scroll_new, append_child, destroy_subtree, node_child_at, flex_child_set_grow, scroll_set_fill_viewport, scroll_content_w, scroll_content_h, scroll_offset_y, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, AXIS_H, AXIS_V, AXIS_BOTH, FIT_TIGHT}
+use photon_core::{f_infinity}
+use self::tree::{LayoutTree, box_set_height, node_set_margin, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, scroll_new, append_child, destroy_subtree, node_child_at, flex_child_set_grow, scroll_set_fill_viewport, scroll_content_w, scroll_content_h, scroll_offset_y, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, AXIS_H, AXIS_V, AXIS_BOTH, FIT_TIGHT}
 use self::layout::{layout_root, scroll_set_offset, flush_layout, layout_diag_count, layout_diag_code, layout_diag_text, layout_diag_clear, DIAG_UNBOUNDED_FLEX}
 use self::dump::{layout_snapshot_matches}
 
@@ -178,7 +179,25 @@ task content_shrink_reclamps() -> void {
     test_assert("offset re-clamped", scroll_offset_y(t, sc) == 0.0)
 }
 
+-- NaN is not an offset: it counts as 0 on its axis, before and after layout.
+task nan_offset_is_zero() -> void {
+    pilot t = layout_tree_new()
+    pilot nan = f_infinity() - f_infinity()
+    pilot root = five_rows(t, nan)
+    pilot sc = node_child_at(t, root, 0)
+    test_assert("NaN before layout", scroll_offset_y(t, sc) == 0.0)
+    scroll_set_offset(t, sc, 0.0, 30.0)
+    test_assert("30 is kept", scroll_offset_y(t, sc) == 30.0)
+    scroll_set_offset(t, sc, nan, nan)
+    test_assert("NaN after layout", scroll_offset_y(t, sc) == 0.0)
+    snap("scroll NaN offset", t, root, rows_dump("0.0", "0.0"))
+    -- infinity means "to the end"
+    scroll_set_offset(t, sc, 0.0, f_infinity())
+    test_assert("infinite offset clamps to the end", scroll_offset_y(t, sc) == 100.0)
+}
+
 task main() {
+    nan_offset_is_zero()
     vertical_unbounded_content()
     offset_clamps()
     negative_offset_clamps()

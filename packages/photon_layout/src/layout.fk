@@ -965,8 +965,9 @@ task scroll_refresh(i: int) -> void {
 task scroll_set_offset(t: LayoutTree, id: int, x: num, y: num) -> void {
     if not slot_contains(t.slots, id) { give back }
     pilot i = handle_index(id)
-    sc_x[i] = x
-    sc_y[i] = y
+    -- NaN would survive the clamp; infinity clamps to the end.
+    if x == x { sc_x[i] = x } else { sc_x[i] = 0.0 }
+    if y == y { sc_y[i] = y } else { sc_y[i] = 0.0 }
     if (ln_flags[i] & FLAG_LAID_OUT) != 0 { scroll_clamp_place(i) }
     ln_flags[i] = ln_flags[i] | FLAG_DIRTY_PAINT
 }
