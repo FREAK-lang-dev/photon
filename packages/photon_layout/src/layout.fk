@@ -449,8 +449,8 @@ task flex_layout_child(ci: int, horiz: bool, mlo: num, mhi: num, clo: num, chi: 
 -- it could not absorb is spread over the rest (CSS flex "resolve flexible
 -- lengths"). The ratio only grows from round to round, so the frozen set
 -- only grows. Children with the same factor freeze in the same round, so there
--- is at most one round per distinct flex_shrink. The rounds only add numbers:
--- every child is still laid out once.
+-- is at most one round per distinct flex_shrink. The rounds only add
+-- cached sizes and lay out nothing.
 task shrink_ratio(i: int, horiz: bool, overflow: num, weight: num) -> num {
     pilot mut ratio = overflow / weight
     pilot mut frozen = 0
