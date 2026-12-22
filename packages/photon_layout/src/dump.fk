@@ -1,0 +1,191 @@
+-- photon_layout::dump: deterministic ASCII tree dump (docs/04 §6) and the
+-- snapshot assertion used by the tests (AGENTS.md: assert_layout_snapshot).
+--
+--   [index:gen] Kind(details) [B] c=(min_w..max_w, min_h..max_h) -> sz=(w, h) @(x, y)
+--
+-- Two spaces of indent per level below the dumped node, children in sibling
+-- order, one line per node, every line ends with "\n". `[B]` marks a
+-- relayout boundary. Constraint bounds print compactly (1280, 12.5, inf);
+-- sizes and offsets always with one decimal (1280.0). Kind details:
+--   Box / Box(name)          Stack / Stack(name)
+--   Flex([name, ]Row|Column[, gap=G])
+--   Wrap([name, ]Row|Column[, spacing=S][, run=R])
+--   TextLeaf("text")         (over 24 bytes: first 21 + "..."; newline,
+--                            tab, quote and backslash escaped C-style)
+--   ScrollViewport([name, ]V|H|Both, off=Y | off=X | off=(X, Y))
+
+use photon_core::{handle_index, handle_gen, slot_contains}
+use self::fmt::{fmt_1dp, fmt_compact}
+use self::tree::{LayoutTree, IDX_MASK, KIND_BOX, KIND_FLEX, KIND_STACK, KIND_WRAP, KIND_TEXT, KIND_SCROLL, FLAG_BOUNDARY, AXIS_H, AXIS_V, ln_self, ln_first, ln_last, ln_prev, ln_kind, ln_flags, ln_name, lc_min_w, lc_max_w, lc_min_h, lc_max_h, sz_w, sz_h, off_x, off_y, fx_dir, fx_gap, wr_run_spacing, tx_text, sc_axis, sc_x, sc_y}
+
+fixed pilot DUMP_TEXT_MAX: int = 24
+fixed pilot DUMP_TEXT_KEEP: int = 21
+
+-- Escape newline, tab, quote and backslash so a dump line stays one line.
+task dump_escape(s: word) -> word {
+    pilot mut out = ""
+    pilot mut start = 0
+    pilot n = s.length()
+    for each i in 0..n {
+        pilot b = s.byte_at(i)
+        pilot mut rep = ""
+        if b == 10 { rep = "\\n" }
+        if b == 9 { rep = "\\t" }
+        if b == 34 { rep = "\\\"" }
+        if b == 92 { rep = "\\\\" }
+        if rep.length() > 0 {
+            out = out + s.substring(start, i - start) + rep
+            start = i + 1
+        }
+    }
+    give back out + s.substring(start, n - start)
+}
+
+task dump_text_label(s: word) -> word {
+    if s.length() <= DUMP_TEXT_MAX { give back "\"" + dump_escape(s) + "\"" }
+    -- cut on a UTF-8 boundary
+    pilot mut k = DUMP_TEXT_KEEP
+    repeat while k > 0 and (s.byte_at(k) & 192) == 128 { k -= 1 }
+    give back "\"" + dump_escape(s.substring(0, k)) + "...\""
+}
+
+task dump_dir(dir: int) -> word {
+    if dir == AXIS_V { give back "Column" }
+    give back "Row"
+}
+
+task with_name(name: word, rest: word) -> word {
+    if name.length() == 0 { give back rest }
+    if rest.length() == 0 { give back name }
+    give back name + ", " + rest
+}
+
+task dump_kind(i: int) -> word {
+    pilot k = ln_kind[i]
+    pilot name = dump_escape(ln_name[i])
+    if k == KIND_BOX {
+        if name.length() == 0 { give back "Box" }
+        give back "Box(" + name + ")"
+    }
+    if k == KIND_STACK {
+        if name.length() == 0 { give back "Stack" }
+        give back "Stack(" + name + ")"
+    }
+    if k == KIND_FLEX {
+        pilot mut d = dump_dir(fx_dir[i])
+        if fx_gap[i] != 0.0 { d = d + ", gap=" + fmt_compact(fx_gap[i]) }
+        give back "Flex(" + with_name(name, d) + ")"
+    }
+    if k == KIND_WRAP {
+        pilot mut d = dump_dir(fx_dir[i])
+        if fx_gap[i] != 0.0 { d = d + ", spacing=" + fmt_compact(fx_gap[i]) }
+        if wr_run_spacing[i] != 0.0 { d = d + ", run=" + fmt_compact(wr_run_spacing[i]) }
+        give back "Wrap(" + with_name(name, d) + ")"
+    }
+    if k == KIND_TEXT {
+        give back "TextLeaf(" + dump_text_label(tx_text[i]) + ")"
+    }
+    if k == KIND_SCROLL {
+        pilot a = sc_axis[i]
+        pilot mut d = ""
+        if a == AXIS_V {
+            d = "V, off=" + fmt_1dp(sc_y[i])
+        } else if a == AXIS_H {
+            d = "H, off=" + fmt_1dp(sc_x[i])
+        } else {
+            d = "Both, off=(" + fmt_1dp(sc_x[i]) + ", " + fmt_1dp(sc_y[i]) + ")"
+        }
+        give back "ScrollViewport(" + with_name(name, d) + ")"
+    }
+    give back "Node"
+}
+
+task dump_line(i: int, indent: int) -> word {
+    pilot mut pre = ""
+    for each k in 0..indent {
+        pre = pre + "  "
+    }
+    pilot id = ln_self[i]
+    pilot mut b = ""
+    if (ln_flags[i] & FLAG_BOUNDARY) != 0 { b = " [B]" }
+    give back pre + "[" + handle_index(id).to_word() + ":" + handle_gen(id).to_word() + "] " + dump_kind(i) + b + " c=(" + fmt_compact(lc_min_w[i]) + ".." + fmt_compact(lc_max_w[i]) + ", " + fmt_compact(lc_min_h[i]) + ".." + fmt_compact(lc_max_h[i]) + ") -> sz=(" + fmt_1dp(sz_w[i]) + ", " + fmt_1dp(sz_h[i]) + ") @(" + fmt_1dp(off_x[i]) + ", " + fmt_1dp(off_y[i]) + ")\n"
+}
+
+-- Pre-order dump of the subtree at `root` ("" for a stale id).
+task dump_ascii(t: LayoutTree, root: int) -> word {
+    if not slot_contains(t.slots, root) { give back "" }
+    pilot mut out = ""
+    pilot mut st: List<int> = []
+    pilot mut sd: List<int> = []
+    st.push(handle_index(root))
+    sd.push(0)
+    repeat while st.length() > 0 {
+        pilot i = st.pop()
+        pilot d = sd.pop()
+        out = out + dump_line(i, d)
+        -- push children last-to-first so the first child pops first
+        pilot mut c = ln_last[i]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            st.push(ci)
+            sd.push(d + 1)
+            c = ln_prev[ci]
+        }
+    }
+    give back out
+}
+
+-- Line `n` (0-based) of a dump, without its newline ("" past the end).
+task dump_line_at(s: word, n: int) -> word {
+    pilot len = s.length()
+    pilot mut line = 0
+    pilot mut start = 0
+    pilot mut i = 0
+    repeat while i < len {
+        if s.byte_at(i) == 10 {
+            if line == n { give back s.substring(start, i - start) }
+            line += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if line == n and start < len { give back s.substring(start, len - start) }
+    give back ""
+}
+
+task dump_line_count(s: word) -> int {
+    pilot mut n = 0
+    for each i in 0..s.length() {
+        if s.byte_at(i) == 10 { n += 1 }
+    }
+    if s.length() > 0 and s.byte_at(s.length() - 1) != 10 { n += 1 }
+    give back n
+}
+
+-- Compare the dump of `root` with `expected`. On mismatch prints both dumps
+-- and the first differing line, and returns false.
+task layout_snapshot_matches(name: word, t: LayoutTree, root: int, expected: word) -> bool {
+    pilot actual = dump_ascii(t, root)
+    if actual == expected { give back true }
+    say "SNAPSHOT MISMATCH: " + name
+    pilot ne = dump_line_count(expected)
+    pilot na = dump_line_count(actual)
+    pilot mut n = ne
+    if na > n { n = na }
+    pilot mut shown = false
+    for each k in 0..n {
+        pilot le = dump_line_at(expected, k)
+        pilot la = dump_line_at(actual, k)
+        if le != la and not shown {
+            say "  first difference at line " + (k + 1).to_word() + ":"
+            say "  - expected: " + le
+            say "  + actual:   " + la
+            shown = true
+        }
+    }
+    say "--- expected"
+    say expected
+    say "--- actual"
+    say actual
+    give back false
+}

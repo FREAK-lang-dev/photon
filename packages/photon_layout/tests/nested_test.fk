@@ -1,0 +1,196 @@
+-- Nested layouts: whole-screen snapshots built from every primitive,
+-- derived by hand (arithmetic above each case).
+use std::test::{test_assert, test_assert_int}
+use photon_core::{handle_make}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, scroll_new, wrap_new, append_child, box_set_width, box_set_height, node_set_padding, node_set_padding_all, node_set_align, node_set_name, flex_set_gap, flex_set_cross_align, flex_child_set_grow, wrap_set_spacing, node_world_x, node_world_y, node_width, node_height, AXIS_H, AXIS_V, CROSS_CENTER, CROSS_STRETCH, FIT_TIGHT}
+use self::layout::{layout_root}
+use self::dump::{layout_snapshot_matches}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+-- The docs/04 §6 app shell. Root 1280x720 -> Column gap 12, stretch:
+--  TitleBar: height 40, padding 10/16, align (-1, 0): offered 1280..1280 x
+--   0..inf -> tight 1280x40 (sized by parent: [B]). "PHOTON" (48x16) is
+--   offered the loosened inner 0..1248 x 0..20, at (16, 10 + (20-16)/2 = 12).
+--  Row gap 16, stretch, Expanded: free 720 - 40 - 12 = 668 -> tight
+--   1280x668 at y = 52. Sidebar width 240 -> 240x668; the viewport is
+--   Expanded: 1280 - 240 - 16 = 1024 -> tight 1024x668 at x = 256.
+--  The viewport's content column is offered 1024..1024 x 0..inf -> 1024 x 32.
+task app_shell() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_gap(t, col, 12.0)
+    flex_set_cross_align(t, col, CROSS_STRETCH)
+    pilot title = add_box(t, col)
+    node_set_name(t, title, "TitleBar")
+    box_set_height(t, title, 40.0)
+    node_set_padding(t, title, 10.0, 16.0, 10.0, 16.0)
+    node_set_align(t, title, -1.0, 0.0)
+    add_text(t, title, "PHOTON")
+    pilot row = row_new(t)
+    append_child(t, col, row)
+    flex_set_gap(t, row, 16.0)
+    flex_set_cross_align(t, row, CROSS_STRETCH)
+    flex_child_set_grow(t, row, 1.0, FIT_TIGHT)
+    pilot side = add_box(t, row)
+    node_set_name(t, side, "Sidebar")
+    box_set_width(t, side, 240.0)
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, row, sc)
+    flex_child_set_grow(t, sc, 1.0, FIT_TIGHT)
+    pilot list = column_new(t)
+    append_child(t, sc, list)
+    add_text(t, list, "item one")
+    add_text(t, list, "item two")
+    layout_root(t, root, 1280.0, 720.0)
+    snap("nested app shell", t, root, "[0:1] Box [B] c=(1280..1280, 720..720) -> sz=(1280.0, 720.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column, gap=12) [B] c=(1280..1280, 720..720) -> sz=(1280.0, 720.0) @(0.0, 0.0)\n" + "    [2:1] Box(TitleBar) [B] c=(1280..1280, 0..inf) -> sz=(1280.0, 40.0) @(0.0, 0.0)\n" + "      [3:1] TextLeaf(\"PHOTON\") c=(0..1248, 0..20) -> sz=(48.0, 16.0) @(16.0, 12.0)\n" + "    [4:1] Flex(Row, gap=16) [B] c=(1280..1280, 668..668) -> sz=(1280.0, 668.0) @(0.0, 52.0)\n" + "      [5:1] Box(Sidebar) [B] c=(0..inf, 668..668) -> sz=(240.0, 668.0) @(0.0, 0.0)\n" + "      [6:1] ScrollViewport(V, off=0.0) [B] c=(1024..1024, 668..668) -> sz=(1024.0, 668.0) @(256.0, 0.0)\n" + "        [7:1] Flex(Column) [B] c=(1024..1024, 0..inf) -> sz=(1024.0, 32.0) @(0.0, 0.0)\n" + "          [8:1] TextLeaf(\"item one\") c=(0..1024, 0..inf) -> sz=(64.0, 16.0) @(0.0, 0.0)\n" + "          [9:1] TextLeaf(\"item two\") c=(0..1024, 0..inf) -> sz=(64.0, 16.0) @(0.0, 16.0)\n")
+    -- World positions add up the parent chain: item two at (256, 52 + 16).
+    test_assert("world x", node_world_x(t, handle_make(9, 1)) == 256.0)
+    test_assert("world y", node_world_y(t, handle_make(9, 1)) == 68.0)
+}
+
+-- A card: height 100, padding 12 -> Row gap 8 (centre) with a 40x40 avatar
+-- and an Expanded column of a title and a body line.
+task add_card(t: LayoutTree, parent: int, title: word, body: word) -> int {
+    pilot card = add_box(t, parent)
+    node_set_name(t, card, "card")
+    box_set_height(t, card, 100.0)
+    node_set_padding_all(t, card, 12.0)
+    pilot row = row_new(t)
+    append_child(t, card, row)
+    flex_set_gap(t, row, 8.0)
+    flex_set_cross_align(t, row, CROSS_CENTER)
+    add_sized(t, row, 40.0, 40.0)
+    pilot texts = column_new(t)
+    append_child(t, row, texts)
+    flex_child_set_grow(t, texts, 1.0, FIT_TIGHT)
+    add_text(t, texts, title)
+    add_text(t, texts, body)
+    give back card
+}
+
+-- Root 300x400 -> Column gap 8, stretch, two cards.
+-- Card: offered 300..300 x 0..inf, height 100 -> tight 300x100 ([B]).
+-- Row: tight inner 276x76 at (12, 12). Avatar offered 0..inf x 0..76, at
+-- y = (76-40)/2 = 18. Text column Expanded: 276 - 40 - 8 = 228 -> offered
+-- 228..228 x 0..76 (centre: loose cross); MainAxisSize.Max on the bounded
+-- 76 -> 228x76 at x = 48. "Title" 40x16; "body text here" 112x16 at y 16.
+-- Second card at y = 100 + 8 = 108.
+task card_list() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_gap(t, col, 8.0)
+    flex_set_cross_align(t, col, CROSS_STRETCH)
+    add_card(t, col, "Title", "body text here")
+    add_card(t, col, "Other", "second body")
+    layout_root(t, root, 300.0, 400.0)
+    snap("nested card list", t, root, "[0:1] Box [B] c=(300..300, 400..400) -> sz=(300.0, 400.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column, gap=8) [B] c=(300..300, 400..400) -> sz=(300.0, 400.0) @(0.0, 0.0)\n" + "    [2:1] Box(card) [B] c=(300..300, 0..inf) -> sz=(300.0, 100.0) @(0.0, 0.0)\n" + "      [3:1] Flex(Row, gap=8) [B] c=(276..276, 76..76) -> sz=(276.0, 76.0) @(12.0, 12.0)\n" + "        [4:1] Box [B] c=(0..inf, 0..76) -> sz=(40.0, 40.0) @(0.0, 18.0)\n" + "        [5:1] Flex(Column) c=(228..228, 0..76) -> sz=(228.0, 76.0) @(48.0, 0.0)\n" + "          [6:1] TextLeaf(\"Title\") c=(0..228, 0..inf) -> sz=(40.0, 16.0) @(0.0, 0.0)\n" + "          [7:1] TextLeaf(\"body text here\") c=(0..228, 0..inf) -> sz=(112.0, 16.0) @(0.0, 16.0)\n" + "    [8:1] Box(card) [B] c=(300..300, 0..inf) -> sz=(300.0, 100.0) @(0.0, 108.0)\n" + "      [9:1] Flex(Row, gap=8) [B] c=(276..276, 76..76) -> sz=(276.0, 76.0) @(12.0, 12.0)\n" + "        [10:1] Box [B] c=(0..inf, 0..76) -> sz=(40.0, 40.0) @(0.0, 18.0)\n" + "        [11:1] Flex(Column) c=(228..228, 0..76) -> sz=(228.0, 76.0) @(48.0, 0.0)\n" + "          [12:1] TextLeaf(\"Other\") c=(0..228, 0..inf) -> sz=(40.0, 16.0) @(0.0, 0.0)\n" + "          [13:1] TextLeaf(\"second body\") c=(0..228, 0..inf) -> sz=(88.0, 16.0) @(0.0, 16.0)\n")
+}
+
+-- Row (stretch) of an Expanded Column and a 100-wide box in 400x200.
+-- Box first pass: 0..inf x 200..200 -> 100x200 at x 300. Column: 300 free
+-- -> tight 300x200. In it (stretch, gap 10): height-50 box -> 300x50;
+-- Expanded box: 200 - 50 - 10 = 140 -> 300x140 at y 60.
+task row_of_column() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_STRETCH)
+    pilot col = column_new(t)
+    append_child(t, row, col)
+    flex_child_set_grow(t, col, 1.0, FIT_TIGHT)
+    flex_set_gap(t, col, 10.0)
+    flex_set_cross_align(t, col, CROSS_STRETCH)
+    pilot top = add_box(t, col)
+    box_set_height(t, top, 50.0)
+    pilot fill = add_box(t, col)
+    flex_child_set_grow(t, fill, 1.0, FIT_TIGHT)
+    pilot side = add_box(t, row)
+    box_set_width(t, side, 100.0)
+    layout_root(t, root, 400.0, 200.0)
+    snap("nested row of column", t, root, "[0:1] Box [B] c=(400..400, 200..200) -> sz=(400.0, 200.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(400..400, 200..200) -> sz=(400.0, 200.0) @(0.0, 0.0)\n" + "    [2:1] Flex(Column, gap=10) [B] c=(300..300, 200..200) -> sz=(300.0, 200.0) @(0.0, 0.0)\n" + "      [3:1] Box [B] c=(300..300, 0..inf) -> sz=(300.0, 50.0) @(0.0, 0.0)\n" + "      [4:1] Box [B] c=(300..300, 140..140) -> sz=(300.0, 140.0) @(0.0, 60.0)\n" + "    [5:1] Box [B] c=(0..inf, 200..200) -> sz=(100.0, 200.0) @(300.0, 0.0)\n")
+}
+
+-- Column (stretch) of a header text and an Expanded vertical viewport with
+-- a Wrap of five 60x20 chips (spacing 4, run 4).
+-- Header: offered 200..200 x 0..inf -> stretched to 200x16.
+-- Viewport: 150 - 16 = 134 -> tight 200x134 at y 16.
+-- Wrap: offered 200..200 x 0..inf; chips loosened 0..200 x 0..inf; runs
+-- 60, 124, 188 | 60, 124 -> width clamp(188, 200, 200) = 200, height
+-- 20 + 4 + 20 = 44; second run at y 24.
+task wrap_in_scroll() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_cross_align(t, col, CROSS_STRETCH)
+    add_text(t, col, "Tags")
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, col, sc)
+    flex_child_set_grow(t, sc, 1.0, FIT_TIGHT)
+    pilot w = wrap_new(t, AXIS_H)
+    append_child(t, sc, w)
+    wrap_set_spacing(t, w, 4.0, 4.0)
+    for each k in 0..5 {
+        add_sized(t, w, 60.0, 20.0)
+    }
+    layout_root(t, root, 200.0, 150.0)
+    pilot k = "] Box [B] c=(0..200, 0..inf) -> sz=(60.0, 20.0) @("
+    snap("nested wrap in scroll", t, root, "[0:1] Box [B] c=(200..200, 150..150) -> sz=(200.0, 150.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column) [B] c=(200..200, 150..150) -> sz=(200.0, 150.0) @(0.0, 0.0)\n" + "    [2:1] TextLeaf(\"Tags\") c=(200..200, 0..inf) -> sz=(200.0, 16.0) @(0.0, 0.0)\n" + "    [3:1] ScrollViewport(V, off=0.0) [B] c=(200..200, 134..134) -> sz=(200.0, 134.0) @(0.0, 16.0)\n" + "      [4:1] Wrap(Row, spacing=4, run=4) [B] c=(200..200, 0..inf) -> sz=(200.0, 44.0) @(0.0, 0.0)\n" + "        [5:1" + k + "0.0, 0.0)\n" + "        [6:1" + k + "64.0, 0.0)\n" + "        [7:1" + k + "128.0, 0.0)\n" + "        [8:1" + k + "0.0, 24.0)\n" + "        [9:1" + k + "64.0, 24.0)\n")
+}
+
+-- Five nested padded boxes (padding 4 each) around a text, root 100x100 with
+-- every box aligned top-left: each level offers its child the loosened
+-- inner box (100-8k), so each shrink-wraps: text 16x16, then 24, 32, 40, 48.
+task nested_padding_chain() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot mut parent = root
+    for each k in 0..4 {
+        pilot b = add_box(t, parent)
+        node_set_padding_all(t, b, 4.0)
+        node_set_align(t, b, -1.0, -1.0)
+        parent = b
+    }
+    add_text(t, parent, "ab")
+    layout_root(t, root, 100.0, 100.0)
+    snap("nested padding chain", t, root, "[0:1] Box [B] c=(100..100, 100..100) -> sz=(100.0, 100.0) @(0.0, 0.0)\n" + "  [1:1] Box c=(0..100, 0..100) -> sz=(48.0, 48.0) @(0.0, 0.0)\n" + "    [2:1] Box c=(0..92, 0..92) -> sz=(40.0, 40.0) @(4.0, 4.0)\n" + "      [3:1] Box c=(0..84, 0..84) -> sz=(32.0, 32.0) @(4.0, 4.0)\n" + "        [4:1] Box c=(0..76, 0..76) -> sz=(24.0, 24.0) @(4.0, 4.0)\n" + "          [5:1] TextLeaf(\"ab\") c=(0..68, 0..68) -> sz=(16.0, 16.0) @(4.0, 4.0)\n")
+    test_assert("text world x = 4 levels of padding", node_world_x(t, handle_make(5, 1)) == 16.0)
+}
+
+-- 100 nested columns (docs/07 torture): each Column is offered the full
+-- tight 100x100 by its parent (MainAxisSize.Max + stretch), the innermost
+-- text is stretched to 100 wide. No stack overflow, finite sizes.
+task deep_columns() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot mut parent = root
+    for each k in 0..100 {
+        pilot c = column_new(t)
+        flex_set_cross_align(t, c, CROSS_STRETCH)
+        append_child(t, parent, c)
+        parent = c
+    }
+    pilot tx = add_text(t, parent, "deep")
+    layout_root(t, root, 100.0, 100.0)
+    test_assert("deep text width", node_width(t, tx) == 100.0)
+    test_assert("deep text height", node_height(t, tx) == 16.0)
+    test_assert("deep text world y", node_world_y(t, tx) == 0.0)
+}
+
+task main() {
+    app_shell()
+    card_list()
+    row_of_column()
+    wrap_in_scroll()
+    nested_padding_chain()
+    deep_columns()
+}

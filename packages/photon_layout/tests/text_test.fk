@@ -1,0 +1,178 @@
+-- TextLeaf snapshots (docs/04 §5.5) with the fixed-advance test measurer:
+-- 8 dp per code point, 16 dp lines, ascent 12, greedy word wrap at max_w.
+-- Expected sizes derived by hand from those rules.
+use std::test::{test_assert, test_assert_int}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_text, append_child, node_set_align, text_set, text_set_metrics, text_set_max_lines, text_set_measurer, text_measure_count, text_line_count, node_baseline, node_layout_count}
+use self::layout::{layout_root}
+use photon_core::{handle_make}
+use self::dump::{layout_snapshot_matches}
+use self::measure::{measure_fixed, measured_w, measured_h, measured_lines, text_measure_dispatch}
+
+-- The first node of a fresh tree: slot 0, generation 1.
+task first_id() -> int {
+    give back handle_make(0, 1)
+}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+-- Root W x H aligned top-left: the text is offered 0..W x 0..H.
+task one_text(s: word, w: num, h: num) -> LayoutTree {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    add_text(t, root, s)
+    layout_root(t, root, w, h)
+    give back t
+}
+
+task head(w: word, h: word) -> word {
+    give back "[0:1] Box [B] c=(" + w + ".." + w + ", " + h + ".." + h + ") -> sz=(" + w + ".0, " + h + ".0) @(0.0, 0.0)\n"
+}
+
+-- "hello world foo" in 0..100: hello(40) + 8 + world(40) = 88; + 8 + foo(24)
+-- = 120 > 100 -> wrap. Two lines: width 88, height 32.
+-- Shrinking to 60 reflows: hello / world / foo -> width 40, height 48.
+-- Growing to 400 joins everything: 15 chars = 120 x 16.
+task reflow() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot tx = add_text(t, root, "hello world foo")
+    layout_root(t, root, 100.0, 200.0)
+    snap("text wraps at width", t, root, head("100", "200") + "  [1:1] TextLeaf(\"hello world foo\") c=(0..100, 0..200) -> sz=(88.0, 32.0) @(0.0, 0.0)\n")
+    test_assert_int("two lines", 2, text_line_count(t, tx))
+    layout_root(t, root, 60.0, 200.0)
+    snap("text reflows on shrink", t, root, head("60", "200") + "  [1:1] TextLeaf(\"hello world foo\") c=(0..60, 0..200) -> sz=(40.0, 48.0) @(0.0, 0.0)\n")
+    test_assert_int("three lines", 3, text_line_count(t, tx))
+    layout_root(t, root, 400.0, 200.0)
+    snap("text joins on grow", t, root, head("400", "200") + "  [1:1] TextLeaf(\"hello world foo\") c=(0..400, 0..200) -> sz=(120.0, 16.0) @(0.0, 0.0)\n")
+    test_assert_int("measured once per width", 3, text_measure_count(t, tx))
+    -- Same constraints again: layout cache hit, no new measure, no new layout.
+    pilot before = node_layout_count(t, tx)
+    layout_root(t, root, 400.0, 200.0)
+    test_assert_int("cache: no re-measure", 3, text_measure_count(t, tx))
+    test_assert_int("cache: no re-layout", before, node_layout_count(t, tx))
+}
+
+-- "ab\ncdef": hard break -> lines of 16 and 32 -> 32 x 32.
+task hard_break() -> void {
+    snap("text hard break", one_text("ab\ncdef", 400.0, 100.0), first_id(), head("400", "100") + "  [1:1] TextLeaf(\"ab\\ncdef\") c=(0..400, 0..100) -> sz=(32.0, 32.0) @(0.0, 0.0)\n")
+}
+
+-- "aa bb cc dd" in 0..20: every word on its own line (16 wide, 4 lines);
+-- max_lines 2 keeps 2 lines -> 16 x 32.
+task max_lines() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot tx = add_text(t, root, "aa bb cc dd")
+    text_set_max_lines(t, tx, 2)
+    layout_root(t, root, 20.0, 100.0)
+    snap("text max lines", t, root, head("20", "100") + "  [1:1] TextLeaf(\"aa bb cc dd\") c=(0..20, 0..100) -> sz=(16.0, 32.0) @(0.0, 0.0)\n")
+}
+
+-- A 12-char word (96) never splits; the leaf clamps to the offered 50.
+task long_word_clamped() -> void {
+    snap("text long word clamped", one_text("abcdefghijkl", 50.0, 100.0), first_id(), head("50", "100") + "  [1:1] TextLeaf(\"abcdefghijkl\") c=(0..50, 0..100) -> sz=(50.0, 16.0) @(0.0, 0.0)\n")
+}
+
+-- The empty text is one empty line: 0 x 16.
+task empty_text() -> void {
+    snap("text empty", one_text("", 100.0, 100.0), first_id(), head("100", "100") + "  [1:1] TextLeaf(\"\") c=(0..100, 0..100) -> sz=(0.0, 16.0) @(0.0, 0.0)\n")
+}
+
+-- Tight constraints override the measurement entirely (and make a boundary).
+task tight_text() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    add_text(t, root, "hi")
+    layout_root(t, root, 100.0, 100.0)
+    snap("text tight", t, root, head("100", "100") + "  [1:1] TextLeaf(\"hi\") [B] c=(100..100, 100..100) -> sz=(100.0, 100.0) @(0.0, 0.0)\n")
+}
+
+-- Custom metrics: advance 10, line 20: "abc def" = 30 + 10 + 30 = 70 x 20.
+task custom_metrics() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot tx = add_text(t, root, "abc def")
+    text_set_metrics(t, tx, 10.0, 20.0, 15.0)
+    layout_root(t, root, 100.0, 100.0)
+    snap("text custom metrics", t, root, head("100", "100") + "  [1:1] TextLeaf(\"abc def\") c=(0..100, 0..100) -> sz=(70.0, 20.0) @(0.0, 0.0)\n")
+    test_assert("baseline = ascent", node_baseline(t, tx) == 15.0)
+}
+
+-- Code points, not bytes: "héllo" is 6 bytes but 5 characters -> 40.
+task utf8_counts_code_points() -> void {
+    snap("text utf8 code points", one_text("héllo", 100.0, 100.0), first_id(), head("100", "100") + "  [1:1] TextLeaf(\"héllo\") c=(0..100, 0..100) -> sz=(40.0, 16.0) @(0.0, 0.0)\n")
+}
+
+-- Editing the text re-measures and relayouts: "hi" (16) -> "hello" (40).
+task edit_remeasures() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot tx = add_text(t, root, "hi")
+    layout_root(t, root, 100.0, 100.0)
+    text_set(t, tx, "hello")
+    layout_root(t, root, 100.0, 100.0)
+    snap("text edit remeasures", t, root, head("100", "100") + "  [1:1] TextLeaf(\"hello\") c=(0..100, 0..100) -> sz=(40.0, 16.0) @(0.0, 0.0)\n")
+    test_assert_int("two measures", 2, text_measure_count(t, tx))
+}
+
+-- Long text is cut in the dump: first 21 bytes + "...".
+task dump_truncates() -> void {
+    snap("text dump truncates", one_text("the quick brown fox jumps", 400.0, 100.0), first_id(), head("400", "100") + "  [1:1] TextLeaf(\"the quick brown fox j...\") c=(0..400, 0..100) -> sz=(200.0, 16.0) @(0.0, 0.0)\n")
+}
+
+-- The wrap width is the exact constraint. "a b" at 8.1 per character is
+-- 24.3 wide, so it fits a 24.3 line even though 24.3 is not a multiple of
+-- 1/64; 24.297 (same 1/64 bucket) is too narrow and wraps to two lines.
+task exact_wrap_width() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot tx = add_text(t, root, "a b")
+    text_set_metrics(t, tx, 8.1, 16.0, 12.0)
+    layout_root(t, root, 24.3, 100.0)
+    test_assert_int("fits its exact width", 1, text_line_count(t, tx))
+    layout_root(t, root, 24.297, 100.0)
+    test_assert_int("wraps just below it", 2, text_line_count(t, tx))
+    layout_root(t, root, 24.3, 100.0)
+    test_assert_int("fits again", 1, text_line_count(t, tx))
+}
+
+-- Measurer unit checks (no tree).
+task measurer_units() -> void {
+    -- spaces at a wrap point are dropped; "ab cd" in 20 -> two lines of 16
+    measure_fixed("ab cd", 8.0, 16.0, 20.0, 0)
+    test_assert_int("wrap lines", 2, measured_lines())
+    test_assert("wrap width", measured_w() == 16.0)
+    -- exact fit: "ab cd" = 40 in 40 stays on one line
+    measure_fixed("ab cd", 8.0, 16.0, 40.0, 0)
+    test_assert_int("exact fit one line", 1, measured_lines())
+    -- trailing newline adds an empty last line
+    measure_fixed("ab\n", 8.0, 16.0, 100.0, 0)
+    test_assert_int("trailing newline", 2, measured_lines())
+    test_assert("trailing newline height", measured_h() == 32.0)
+    -- unknown measurer ids measure empty
+    text_measure_dispatch(99, "abc", 8.0, 16.0, 100.0, 0)
+    test_assert_int("unknown measurer", 0, measured_lines())
+}
+
+task main() {
+    exact_wrap_width()
+    reflow()
+    hard_break()
+    max_lines()
+    long_word_clamped()
+    empty_text()
+    tight_text()
+    custom_metrics()
+    utf8_counts_code_points()
+    edit_remeasures()
+    dump_truncates()
+    measurer_units()
+}

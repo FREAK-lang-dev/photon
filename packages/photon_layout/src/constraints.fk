@@ -1,0 +1,158 @@
+-- photon_layout::constraints: BoxConstraints algebra (docs/04 §3).
+--
+-- Builds on photon_core::math::BoxConstraints { min_w, max_w, min_h, max_h }.
+-- Shapes are references in FREAK, so every helper returns a NEW shape.
+-- "Unbounded" is +inf (photon_core::f_infinity). Mins are always finite.
+-- The layout hot path in photon_layout::layout works on the four numbers
+-- directly; these helpers are the public, allocation-per-call API.
+
+use photon_core::{BoxConstraints, Size, EdgeInsets, f_infinity, f_is_finite, fmax, fmin, fclamp}
+use self::fmt::{fmt_compact}
+
+task bc(min_w: num, max_w: num, min_h: num, max_h: num) -> BoxConstraints {
+    give back BoxConstraints { min_w: min_w, max_w: max_w, min_h: min_h, max_h: max_h }
+}
+
+-- One axis of sanitization: min becomes finite and >= 0 (NaN, negative and
+-- infinite mins all become 0); max becomes >= min (NaN max is unbounded).
+task bc_sane_min(v: num) -> num {
+    if not (v >= 0.0) { give back 0.0 }
+    if not f_is_finite(v) { give back 0.0 }
+    give back v
+}
+
+task bc_sane_max(lo: num, v: num) -> num {
+    if v != v { give back f_infinity() }
+    if v < lo { give back lo }
+    give back v
+}
+
+-- Repair any constraints into a normalized set (docs/07 §6.2: NaN input is
+-- sanitized, never propagated).
+task bc_sanitize(c: BoxConstraints) -> BoxConstraints {
+    pilot mnw = bc_sane_min(c.min_w)
+    pilot mnh = bc_sane_min(c.min_h)
+    give back BoxConstraints { min_w: mnw, max_w: bc_sane_max(mnw, c.max_w), min_h: mnh, max_h: bc_sane_max(mnh, c.max_h) }
+}
+
+task bc_is_normalized(c: BoxConstraints) -> bool {
+    give back c.min_w >= 0.0 and f_is_finite(c.min_w) and c.max_w >= c.min_w and c.min_h >= 0.0 and f_is_finite(c.min_h) and c.max_h >= c.min_h
+}
+
+task bc_tight(w: num, h: num) -> BoxConstraints {
+    give back BoxConstraints { min_w: w, max_w: w, min_h: h, max_h: h }
+}
+
+task bc_tight_size(s: Size) -> BoxConstraints {
+    give back bc_tight(s.w, s.h)
+}
+
+task bc_loose(w: num, h: num) -> BoxConstraints {
+    give back BoxConstraints { min_w: 0.0, max_w: w, min_h: 0.0, max_h: h }
+}
+
+task bc_loose_size(s: Size) -> BoxConstraints {
+    give back bc_loose(s.w, s.h)
+}
+
+-- Option<f32> spelled as a has_* flag: an absent axis is 0..inf.
+task bc_tight_for(has_w: bool, w: num, has_h: bool, h: num) -> BoxConstraints {
+    pilot inf = f_infinity()
+    pilot mut c = BoxConstraints { min_w: 0.0, max_w: inf, min_h: 0.0, max_h: inf }
+    if has_w {
+        c.min_w = w
+        c.max_w = w
+    }
+    if has_h {
+        c.min_h = h
+        c.max_h = h
+    }
+    give back c
+}
+
+task bc_unbounded() -> BoxConstraints {
+    pilot inf = f_infinity()
+    give back BoxConstraints { min_w: 0.0, max_w: inf, min_h: 0.0, max_h: inf }
+}
+
+task bc_is_tight(c: BoxConstraints) -> bool {
+    give back c.min_w == c.max_w and c.min_h == c.max_h
+}
+
+task bc_has_bounded_width(c: BoxConstraints) -> bool {
+    give back f_is_finite(c.max_w)
+}
+
+task bc_has_bounded_height(c: BoxConstraints) -> bool {
+    give back f_is_finite(c.max_h)
+}
+
+task bc_eq(a: BoxConstraints, b: BoxConstraints) -> bool {
+    give back a.min_w == b.min_w and a.max_w == b.max_w and a.min_h == b.min_h and a.max_h == b.max_h
+}
+
+-- docs/04 §3 deflate: shrink by insets, never below 0, unbounded stays unbounded.
+task bc_deflate(c: BoxConstraints, e: EdgeInsets) -> BoxConstraints {
+    pilot horiz = e.left + e.right
+    pilot vert = e.top + e.bottom
+    pilot nmnw = fmax(0.0, c.min_w - horiz)
+    pilot nmnh = fmax(0.0, c.min_h - vert)
+    pilot mut nmxw = f_infinity()
+    if f_is_finite(c.max_w) { nmxw = fmax(nmnw, c.max_w - horiz) }
+    pilot mut nmxh = f_infinity()
+    if f_is_finite(c.max_h) { nmxh = fmax(nmnh, c.max_h - vert) }
+    give back BoxConstraints { min_w: nmnw, max_w: nmxw, min_h: nmnh, max_h: nmxh }
+}
+
+-- Mins drop to 0, maxes stay.
+task bc_loosen(c: BoxConstraints) -> BoxConstraints {
+    give back BoxConstraints { min_w: 0.0, max_w: c.max_w, min_h: 0.0, max_h: c.max_h }
+}
+
+-- Clamp `c`'s bounds into `parent`'s bounds (Flutter's enforce).
+task bc_enforce(c: BoxConstraints, parent: BoxConstraints) -> BoxConstraints {
+    give back BoxConstraints {
+        min_w: fclamp(c.min_w, parent.min_w, parent.max_w),
+        max_w: fclamp(c.max_w, parent.min_w, parent.max_w),
+        min_h: fclamp(c.min_h, parent.min_h, parent.max_h),
+        max_h: fclamp(c.max_h, parent.min_h, parent.max_h)
+    }
+}
+
+task bc_constrain_w(c: BoxConstraints, w: num) -> num {
+    if w != w { give back c.min_w }
+    give back fclamp(w, c.min_w, c.max_w)
+}
+
+task bc_constrain_h(c: BoxConstraints, h: num) -> num {
+    if h != h { give back c.min_h }
+    give back fclamp(h, c.min_h, c.max_h)
+}
+
+-- docs/04 §3 constrain: clamp each axis (NaN becomes the minimum).
+task bc_constrain(c: BoxConstraints, s: Size) -> Size {
+    give back Size { w: bc_constrain_w(c, s.w), h: bc_constrain_h(c, s.h) }
+}
+
+-- Largest size allowed (may be infinite).
+task bc_biggest(c: BoxConstraints) -> Size {
+    give back Size { w: c.max_w, h: c.max_h }
+}
+
+-- Largest FINITE size: an unbounded axis falls back to its minimum.
+task bc_biggest_finite(c: BoxConstraints) -> Size {
+    pilot mut w = c.max_w
+    if not f_is_finite(w) { w = c.min_w }
+    pilot mut h = c.max_h
+    if not f_is_finite(h) { h = c.min_h }
+    give back Size { w: w, h: h }
+}
+
+task bc_smallest(c: BoxConstraints) -> Size {
+    give back Size { w: c.min_w, h: c.min_h }
+}
+
+-- "(min_w..max_w, min_h..max_h)", the dump_ascii `c=` text.
+task bc_text(c: BoxConstraints) -> word {
+    give back "(" + fmt_compact(c.min_w) + ".." + fmt_compact(c.max_w) + ", " + fmt_compact(c.min_h) + ".." + fmt_compact(c.max_h) + ")"
+}

@@ -190,7 +190,7 @@ Let `main` be X for Row / Y for Column, and `cross` be the perpendicular axis.
 
 ### 5.5 `TextLeaf`
 * Calls `text_measurer.layout_paragraph(text_handle, style, max_width = constraints.max_w)`.
-* Caches the resulting `ParagraphLayout` (keyed by `(text_revision, quantized_max_w)`) so identical constraints don't re-shape!
+* Caches the resulting `ParagraphLayout` (keyed by `(text_revision, max_w)` — the exact width, since any rounding can cross a line-break threshold) so identical constraints don't re-shape!
 * Returns `constraints.constrain(paragraph.bounding_size)`.
 
 ### 5.6 `ScrollViewport`

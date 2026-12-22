@@ -123,22 +123,24 @@ Phase 0 (photon_core + photon_test PNG/Diff)
 ## Phase 1D: Arena Layout Engine (`photon_layout`)
 **Spec:** `docs/04_LAYOUT_ENGINE.md`
 
-- [ ] `LayoutTree` backed by `SlotMap<LayoutNode>` with intrusive linked-list children (`parent`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`).
-- [ ] `BoxConstraints { min_w, max_w, min_h, max_h }` with full sanitization helpers (`tight`, `loose`, `constrain`, `deflate`, `is_tight`).
-- [ ] **Relayout Boundary** detection (`is_tight || is_root || sized_by_parent`) + depth-sorted dirty boundary queue.
-- [ ] Layout primitives:
-  - [ ] `Box` (fixed/min/max width/height, aspect ratio, padding, margin)
-  - [ ] `Flex` (`Row` / `Column`, `MainAxisAlignment`, `CrossAxisAlignment`, `MainAxisSize`, `gap`, `flex_grow`, `flex_shrink`, baseline alignment)
-  - [ ] `Stack` & `Positioned` (anchored `top/right/bottom/left` + non-positioned alignment)
-  - [ ] `Wrap` (multi-line flowing rows/columns with `run_spacing`)
-  - [ ] `TextLeaf` (bridges `TextMeasurer` trait to resolve height-for-width wrapping under `BoxConstraints`)
-  - [ ] `ScrollViewport` (passes unbounded constraint along scroll axis, clamps viewport size, tracks `scroll_offset` & `content_size`)
-- [ ] Deterministic ASCII Tree-Dump serializer (`dump_ascii()`) for agent inspection & snapshot tests.
+- [x] `LayoutTree` backed by `SlotMap<LayoutNode>` with intrusive linked-list children (`parent`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`).
+- [x] `BoxConstraints { min_w, max_w, min_h, max_h }` with full sanitization helpers (`tight`, `loose`, `constrain`, `deflate`, `is_tight`).
+- [x] **Relayout Boundary** detection (`is_tight || is_root || sized_by_parent`) + depth-sorted dirty boundary queue.
+- [x] Layout primitives:
+  - [x] `Box` (fixed/min/max width/height, aspect ratio, padding, margin)
+  - [x] `Flex` (`Row` / `Column`, `MainAxisAlignment`, `CrossAxisAlignment`, `MainAxisSize`, `gap`, `flex_grow`, `flex_shrink`, baseline alignment)
+  - [x] `Stack` & `Positioned` (anchored `top/right/bottom/left` + non-positioned alignment)
+  - [x] `Wrap` (multi-line flowing rows/columns with `run_spacing`)
+  - [x] `TextLeaf` (bridges `TextMeasurer` trait to resolve height-for-width wrapping under `BoxConstraints`)
+  - [x] `ScrollViewport` (passes unbounded constraint along scroll axis, clamps viewport size, tracks `scroll_offset` & `content_size`)
+- [x] Deterministic ASCII Tree-Dump serializer (`dump_ascii()`) for agent inspection & snapshot tests.
 
 **Gate 1D Exit Criteria:**
 - 60+ layout snapshot tests pass (nested Flex, unbounded scroll inside bounded container, tight vs loose constraints, text reflowing height when width shrinks, `Positioned` inside `Stack`).
 - Relayout Boundary proof test: mutating a leaf inside a fixed-size card verifies `layout_count` of the root and sibling subtrees remains `0`.
 - Benchmark: 5,000-node tree full layout in `< 1.5 ms`; incremental single-boundary relayout in `< 0.05 ms`.
+
+**Gate 1D status: PASSED** on FREAK 0.16.1, LLVM and C backends: 83 hand-derived `dump_ascii` snapshot assertions, the boundary proof `tests/boundary_test.fk::proof_fixed_card` (root and sibling `layout_count` stay 0), and `bench/layout_bench.fk` (`--opt=3`, 2.1 GHz Xeon): 5,003-node full layout median 0.96–1.02 ms, one-text-edit relayout 2.5 µs, whole-card relayout 9.8 µs. See `packages/photon_layout/README.md`.
 
 ---
 

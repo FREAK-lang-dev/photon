@@ -5,7 +5,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # Dependency order (BIBLE §2): core first, harness last.
-packages=(photon_core photon_test)
+packages=(photon_core photon_test photon_layout)
 status=0
 for pkg in "${packages[@]}"; do
   dir="$root/packages/$pkg"

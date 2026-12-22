@@ -1,0 +1,134 @@
+-- Wrap snapshots (docs/04 §5.4), derived by hand. Children are offered the
+-- loosened constraints; a child joins the current run while
+-- run_main + spacing + child_main <= max_main.
+use std::test::{test_assert, test_assert_int}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_sized, add_text, wrap_new, append_child, node_set_align, wrap_set_spacing, wrap_set_align, AXIS_H, AXIS_V, MAIN_START, MAIN_CENTER, MAIN_END, CROSS_START, CROSS_CENTER}
+use self::layout::{layout_root}
+use self::dump::{layout_snapshot_matches}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+task boxes(t: LayoutTree, parent: int, n: int, w: num, h: num) -> void {
+    for each k in 0..n {
+        add_sized(t, parent, w, h)
+    }
+}
+
+-- Six 50x20 boxes, spacing 10, run spacing 5, offered 0..200: runs of three
+-- (50, 110, 170; a fourth would need 230). Size = widest run 170 x
+-- (20 + 5 + 20) = 45. Second run at y = 25.
+task runs_shrink_wrap() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot w = wrap_new(t, AXIS_H)
+    append_child(t, root, w)
+    wrap_set_spacing(t, w, 10.0, 5.0)
+    boxes(t, w, 6, 50.0, 20.0)
+    layout_root(t, root, 200.0, 300.0)
+    pilot k = "] Box [B] c=(0..200, 0..300) -> sz=(50.0, 20.0) @("
+    snap("wrap runs shrink-wrap", t, root, "[0:1] Box [B] c=(200..200, 300..300) -> sz=(200.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Wrap(Row, spacing=10, run=5) c=(0..200, 0..300) -> sz=(170.0, 45.0) @(0.0, 0.0)\n" + "    [2:1" + k + "0.0, 0.0)\n" + "    [3:1" + k + "60.0, 0.0)\n" + "    [4:1" + k + "120.0, 0.0)\n" + "    [5:1" + k + "0.0, 25.0)\n" + "    [6:1" + k + "60.0, 25.0)\n" + "    [7:1" + k + "120.0, 25.0)\n")
+}
+
+-- Same boxes in a tight 200x100 wrap with centred runs: each run is 170
+-- wide, lead (200-170)/2 = 15 -> x = 15, 75, 135.
+task center_alignment() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot w = wrap_new(t, AXIS_H)
+    append_child(t, root, w)
+    wrap_set_spacing(t, w, 10.0, 5.0)
+    wrap_set_align(t, w, MAIN_CENTER, MAIN_START, CROSS_START)
+    boxes(t, w, 6, 50.0, 20.0)
+    layout_root(t, root, 200.0, 100.0)
+    pilot k = "] Box [B] c=(0..200, 0..100) -> sz=(50.0, 20.0) @("
+    snap("wrap center alignment", t, root, "[0:1] Box [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "  [1:1] Wrap(Row, spacing=10, run=5) [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [2:1" + k + "15.0, 0.0)\n" + "    [3:1" + k + "75.0, 0.0)\n" + "    [4:1" + k + "135.0, 0.0)\n" + "    [5:1" + k + "15.0, 25.0)\n" + "    [6:1" + k + "75.0, 25.0)\n" + "    [7:1" + k + "135.0, 25.0)\n")
+}
+
+-- Four children 50 wide (heights 20, 40, 20, 30) fill exactly one 200 run
+-- (cross 40). Run alignment END: lead 100 - 40 = 60. Cross centre in the
+-- run: y = 60 + (40-h)/2 -> 70, 60, 70, 65.
+task run_end_cross_center() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot w = wrap_new(t, AXIS_H)
+    append_child(t, root, w)
+    wrap_set_align(t, w, MAIN_START, MAIN_END, CROSS_CENTER)
+    add_sized(t, w, 50.0, 20.0)
+    add_sized(t, w, 50.0, 40.0)
+    add_sized(t, w, 50.0, 20.0)
+    add_sized(t, w, 50.0, 30.0)
+    layout_root(t, root, 200.0, 100.0)
+    snap("wrap run end cross center", t, root, "[0:1] Box [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "  [1:1] Wrap(Row) [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..200, 0..100) -> sz=(50.0, 20.0) @(0.0, 70.0)\n" + "    [3:1] Box [B] c=(0..200, 0..100) -> sz=(50.0, 40.0) @(50.0, 60.0)\n" + "    [4:1] Box [B] c=(0..200, 0..100) -> sz=(50.0, 20.0) @(100.0, 70.0)\n" + "    [5:1] Box [B] c=(0..200, 0..100) -> sz=(50.0, 30.0) @(150.0, 65.0)\n")
+}
+
+-- Vertical wrap in 100x100, run spacing 10: three 40x40 -> column runs of
+-- two (40, 80; a third needs 120). Second run at x = 40 + 10 = 50.
+task column_wrap() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot w = wrap_new(t, AXIS_V)
+    append_child(t, root, w)
+    wrap_set_spacing(t, w, 0.0, 10.0)
+    boxes(t, w, 3, 40.0, 40.0)
+    layout_root(t, root, 100.0, 100.0)
+    snap("wrap column", t, root, "[0:1] Box [B] c=(100..100, 100..100) -> sz=(100.0, 100.0) @(0.0, 0.0)\n" + "  [1:1] Wrap(Column, run=10) [B] c=(100..100, 100..100) -> sz=(100.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..100, 0..100) -> sz=(40.0, 40.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(0..100, 0..100) -> sz=(40.0, 40.0) @(0.0, 40.0)\n" + "    [4:1] Box [B] c=(0..100, 0..100) -> sz=(40.0, 40.0) @(50.0, 0.0)\n")
+}
+
+-- A child wider than the line is clamped by the loose offer (150 -> 100) and
+-- fills its own run; the next child (30) wraps to y = 20.
+task oversize_child() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot w = wrap_new(t, AXIS_H)
+    append_child(t, root, w)
+    add_sized(t, w, 150.0, 20.0)
+    add_sized(t, w, 30.0, 20.0)
+    layout_root(t, root, 100.0, 100.0)
+    snap("wrap oversize child", t, root, "[0:1] Box [B] c=(100..100, 100..100) -> sz=(100.0, 100.0) @(0.0, 0.0)\n" + "  [1:1] Wrap(Row) [B] c=(100..100, 100..100) -> sz=(100.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..100, 0..100) -> sz=(100.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(0..100, 0..100) -> sz=(30.0, 20.0) @(0.0, 20.0)\n")
+}
+
+-- Word chips: "aa"(16) "bbbb"(32) "cc"(16) "dddddd"(48), spacing 8 in 100:
+-- 16, 56, 80, then 80+8+48 = 136 > 100 -> wrap; second run at y = 16.
+task text_chips() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot w = wrap_new(t, AXIS_H)
+    append_child(t, root, w)
+    wrap_set_spacing(t, w, 8.0, 0.0)
+    add_text(t, w, "aa")
+    add_text(t, w, "bbbb")
+    add_text(t, w, "cc")
+    add_text(t, w, "dddddd")
+    layout_root(t, root, 100.0, 50.0)
+    snap("wrap text chips", t, root, "[0:1] Box [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Wrap(Row, spacing=8) [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] TextLeaf(\"aa\") c=(0..100, 0..50) -> sz=(16.0, 16.0) @(0.0, 0.0)\n" + "    [3:1] TextLeaf(\"bbbb\") c=(0..100, 0..50) -> sz=(32.0, 16.0) @(24.0, 0.0)\n" + "    [4:1] TextLeaf(\"cc\") c=(0..100, 0..50) -> sz=(16.0, 16.0) @(64.0, 0.0)\n" + "    [5:1] TextLeaf(\"dddddd\") c=(0..100, 0..50) -> sz=(48.0, 16.0) @(0.0, 16.0)\n")
+}
+
+-- Shrinking the width re-runs the line breaking: the same chips in 60 ->
+-- runs [aa bbbb] (56), [cc] (16; cc + dddddd = 72 > 60), [dddddd].
+task rewrap_on_shrink() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot w = wrap_new(t, AXIS_H)
+    append_child(t, root, w)
+    wrap_set_spacing(t, w, 8.0, 0.0)
+    add_text(t, w, "aa")
+    add_text(t, w, "bbbb")
+    add_text(t, w, "cc")
+    add_text(t, w, "dddddd")
+    layout_root(t, root, 100.0, 50.0)
+    layout_root(t, root, 60.0, 50.0)
+    snap("wrap rewrap on shrink", t, root, "[0:1] Box [B] c=(60..60, 50..50) -> sz=(60.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Wrap(Row, spacing=8) [B] c=(60..60, 50..50) -> sz=(60.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] TextLeaf(\"aa\") c=(0..60, 0..50) -> sz=(16.0, 16.0) @(0.0, 0.0)\n" + "    [3:1] TextLeaf(\"bbbb\") c=(0..60, 0..50) -> sz=(32.0, 16.0) @(24.0, 0.0)\n" + "    [4:1] TextLeaf(\"cc\") c=(0..60, 0..50) -> sz=(16.0, 16.0) @(0.0, 16.0)\n" + "    [5:1] TextLeaf(\"dddddd\") c=(0..60, 0..50) -> sz=(48.0, 16.0) @(0.0, 32.0)\n")
+}
+
+task main() {
+    runs_shrink_wrap()
+    center_alignment()
+    run_end_cross_center()
+    column_wrap()
+    oversize_child()
+    text_chips()
+    rewrap_on_shrink()
+}

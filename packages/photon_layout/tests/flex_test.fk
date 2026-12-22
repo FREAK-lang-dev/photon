@@ -1,0 +1,379 @@
+-- Flex (Row / Column) snapshots (docs/04 §5.2). Expected dumps derived by
+-- hand; the arithmetic is in the comment above each case.
+-- Fixed-size boxes are always relayout boundaries ([B]): their own tight
+-- size makes them sized-by-parent.
+use std::test::{test_assert, test_assert_int}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, append_child, box_set_width, box_set_height, node_set_align, node_set_padding_all, node_set_margin, flex_set_main_align, flex_set_cross_align, flex_set_main_size, flex_set_gap, flex_child_set_grow, flex_child_set_shrink, text_set_metrics, node_width, node_x, box_set_aspect_ratio, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MIN, FIT_TIGHT, FIT_LOOSE}
+use self::layout::{layout_root}
+use photon_core::{handle_make}
+use self::dump::{layout_snapshot_matches}
+
+-- The first node of a fresh tree: slot 0, generation 1.
+task first_id() -> int {
+    give back handle_make(0, 1)
+}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+fixed pilot HEAD_400x100: word = "[0:1] Box [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n"
+fixed pilot ROW_GAP10: word = "  [1:1] Flex(Row, gap=10) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n"
+
+-- Root 400x100 -> Row (tight, a boundary) gap 10 with 50x20, 60x30, 70x40.
+-- Children are offered 0..inf x 0..100. Used = 180 + 2 gaps = 200; rem = 200.
+task three_row(align: int) -> LayoutTree {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_gap(t, row, 10.0)
+    flex_set_main_align(t, row, align)
+    add_sized(t, row, 50.0, 20.0)
+    add_sized(t, row, 60.0, 30.0)
+    add_sized(t, row, 70.0, 40.0)
+    layout_root(t, root, 400.0, 100.0)
+    give back t
+}
+
+task kids3(x1: word, x2: word, x3: word) -> word {
+    give back "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(50.0, 20.0) @(" + x1 + ", 0.0)\n" + "    [3:1] Box [B] c=(0..inf, 0..100) -> sz=(60.0, 30.0) @(" + x2 + ", 0.0)\n" + "    [4:1] Box [B] c=(0..inf, 0..100) -> sz=(70.0, 40.0) @(" + x3 + ", 0.0)\n"
+}
+
+task main_aligns() -> void {
+    -- start: 0, 50+10, 60+60+10
+    snap("row start", three_row(0), first_id(), HEAD_400x100 + ROW_GAP10 + kids3("0.0", "60.0", "130.0"))
+    -- center: lead 100
+    snap("row center", three_row(MAIN_CENTER), first_id(), HEAD_400x100 + ROW_GAP10 + kids3("100.0", "160.0", "230.0"))
+    -- end: lead 200
+    snap("row end", three_row(MAIN_END), first_id(), HEAD_400x100 + ROW_GAP10 + kids3("200.0", "260.0", "330.0"))
+    -- space-between: between 100 -> 0, 50+10+100, 160+60+10+100
+    snap("row space-between", three_row(MAIN_SPACE_BETWEEN), first_id(), HEAD_400x100 + ROW_GAP10 + kids3("0.0", "160.0", "330.0"))
+    -- space-around: between 200/3, lead 100/3 -> 33.3, 160.0, 296.7
+    snap("row space-around", three_row(MAIN_SPACE_AROUND), first_id(), HEAD_400x100 + ROW_GAP10 + kids3("33.3", "160.0", "296.7"))
+    -- space-evenly: between = lead = 50 -> 50, 160, 280
+    snap("row space-evenly", three_row(MAIN_SPACE_EVENLY), first_id(), HEAD_400x100 + ROW_GAP10 + kids3("50.0", "160.0", "280.0"))
+}
+
+-- Cross alignment in a 400x100 row: 50x20 and 60x40.
+task cross_row(ca: int) -> LayoutTree {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, ca)
+    add_sized(t, row, 50.0, 20.0)
+    add_sized(t, row, 60.0, 40.0)
+    layout_root(t, root, 400.0, 100.0)
+    give back t
+}
+
+task cross_aligns() -> void {
+    pilot row = "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n"
+    -- center: (100-20)/2 = 40, (100-40)/2 = 30
+    snap("row cross center", cross_row(CROSS_CENTER), first_id(), HEAD_400x100 + row + "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(50.0, 20.0) @(0.0, 40.0)\n" + "    [3:1] Box [B] c=(0..inf, 0..100) -> sz=(60.0, 40.0) @(50.0, 30.0)\n")
+    -- end: 80, 60
+    snap("row cross end", cross_row(CROSS_END), first_id(), HEAD_400x100 + row + "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(50.0, 20.0) @(0.0, 80.0)\n" + "    [3:1] Box [B] c=(0..inf, 0..100) -> sz=(60.0, 40.0) @(50.0, 60.0)\n")
+}
+
+-- Stretch: cross is tight 100. Box width 50 -> 50x100 (tight own size, [B]);
+-- text "hi" is offered 0..inf x 100..100 -> 16x100, not tight, not a boundary.
+task cross_stretch() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_STRETCH)
+    pilot b = add_box(t, row)
+    box_set_width(t, b, 50.0)
+    add_text(t, row, "hi")
+    layout_root(t, root, 400.0, 100.0)
+    snap("row cross stretch", t, root, HEAD_400x100 + "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 100..100) -> sz=(50.0, 100.0) @(0.0, 0.0)\n" + "    [3:1] TextLeaf(\"hi\") c=(0..inf, 100..100) -> sz=(16.0, 100.0) @(50.0, 0.0)\n")
+}
+
+-- Loose row (root aligned top-left): MainAxisSize.Min wraps 50+10+60 = 120,
+-- cross = tallest child 30. Not tight, parent uses its size: no [B].
+task main_size_min_and_max() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_gap(t, row, 10.0)
+    flex_set_main_size(t, row, MAIN_SIZE_MIN)
+    add_sized(t, row, 50.0, 20.0)
+    add_sized(t, row, 60.0, 30.0)
+    layout_root(t, root, 400.0, 100.0)
+    pilot kids = "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(50.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(0..inf, 0..100) -> sz=(60.0, 30.0) @(60.0, 0.0)\n"
+    snap("row main size min", t, first_id(), HEAD_400x100 + "  [1:1] Flex(Row, gap=10) c=(0..400, 0..100) -> sz=(120.0, 30.0) @(0.0, 0.0)\n" + kids)
+    -- MainAxisSize.Max takes the whole bounded main axis: 400.
+    flex_set_main_size(t, row, 0)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row main size max", t, first_id(), HEAD_400x100 + "  [1:1] Flex(Row, gap=10) c=(0..400, 0..100) -> sz=(400.0, 30.0) @(0.0, 0.0)\n" + kids)
+}
+
+-- Fixed 100 + grow 1 + grow 3 in 400: free 300 -> 75 and 225 (Expanded:
+-- tight main). Auto boxes are then 75x0 and 225x0 (no child, height 0..100).
+task grow_tight() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    add_sized(t, row, 100.0, 20.0)
+    pilot a = add_box(t, row)
+    flex_child_set_grow(t, a, 1.0, FIT_TIGHT)
+    pilot b = add_box(t, row)
+    flex_child_set_grow(t, b, 3.0, FIT_TIGHT)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row grow tight", t, root, HEAD_400x100 + "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(100.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box c=(75..75, 0..100) -> sz=(75.0, 0.0) @(100.0, 0.0)\n" + "    [4:1] Box c=(225..225, 0..100) -> sz=(225.0, 0.0) @(175.0, 0.0)\n")
+}
+
+-- Flexible (loose): text "abc" offered 0..300 keeps its natural 24x16.
+task grow_loose() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    add_sized(t, row, 100.0, 20.0)
+    pilot a = add_text(t, row, "abc")
+    flex_child_set_grow(t, a, 1.0, FIT_LOOSE)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row grow loose", t, root, HEAD_400x100 + "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(100.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] TextLeaf(\"abc\") c=(0..300, 0..100) -> sz=(24.0, 16.0) @(100.0, 0.0)\n")
+}
+
+-- Gaps come off the free space: 400 - 100 - 2*20 = 260 -> 130 each.
+task grow_with_gap() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_gap(t, row, 20.0)
+    add_sized(t, row, 100.0, 20.0)
+    pilot a = add_box(t, row)
+    flex_child_set_grow(t, a, 1.0, FIT_TIGHT)
+    pilot b = add_box(t, row)
+    flex_child_set_grow(t, b, 1.0, FIT_TIGHT)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row grow with gap", t, root, HEAD_400x100 + "  [1:1] Flex(Row, gap=20) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(100.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box c=(130..130, 0..100) -> sz=(130.0, 0.0) @(120.0, 0.0)\n" + "    [4:1] Box c=(130..130, 0..100) -> sz=(130.0, 0.0) @(270.0, 0.0)\n")
+}
+
+-- Column 200x300: 50x40, grow 1, 60x60. Free = 300 - 100 = 200 for the grow box.
+task column_grow() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    add_sized(t, col, 50.0, 40.0)
+    pilot g = add_box(t, col)
+    flex_child_set_grow(t, g, 1.0, FIT_TIGHT)
+    add_sized(t, col, 60.0, 60.0)
+    layout_root(t, root, 200.0, 300.0)
+    snap("column grow", t, root, "[0:1] Box [B] c=(200..200, 300..300) -> sz=(200.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column) [B] c=(200..200, 300..300) -> sz=(200.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..200, 0..inf) -> sz=(50.0, 40.0) @(0.0, 0.0)\n" + "    [3:1] Box c=(0..200, 200..200) -> sz=(0.0, 200.0) @(0.0, 40.0)\n" + "    [4:1] Box [B] c=(0..200, 0..inf) -> sz=(60.0, 60.0) @(0.0, 240.0)\n")
+}
+
+-- Column cross centre in 200 wide: x = (200-50)/2 = 75, (200-100)/2 = 50.
+task column_cross_center() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_cross_align(t, col, CROSS_CENTER)
+    add_sized(t, col, 50.0, 40.0)
+    add_sized(t, col, 100.0, 20.0)
+    layout_root(t, root, 200.0, 300.0)
+    snap("column cross center", t, root, "[0:1] Box [B] c=(200..200, 300..300) -> sz=(200.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column) [B] c=(200..200, 300..300) -> sz=(200.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..200, 0..inf) -> sz=(50.0, 40.0) @(75.0, 0.0)\n" + "    [3:1] Box [B] c=(0..200, 0..inf) -> sz=(100.0, 20.0) @(50.0, 40.0)\n")
+}
+
+-- Column main end: 300 - (40 + 20) = 240 lead.
+task column_main_end() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_main_align(t, col, MAIN_END)
+    add_sized(t, col, 50.0, 40.0)
+    add_sized(t, col, 100.0, 20.0)
+    layout_root(t, root, 200.0, 300.0)
+    snap("column main end", t, root, "[0:1] Box [B] c=(200..200, 300..300) -> sz=(200.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column) [B] c=(200..200, 300..300) -> sz=(200.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..200, 0..inf) -> sz=(50.0, 40.0) @(0.0, 240.0)\n" + "    [3:1] Box [B] c=(0..200, 0..inf) -> sz=(100.0, 20.0) @(0.0, 280.0)\n")
+}
+
+-- Shrink: two 200-wide children, shrink 1 each, in 300: overflow 100, weights
+-- 200 and 200 -> each gives back 50 and is relaid out tight at 150.
+task shrink_even() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 200.0, 20.0)
+    flex_child_set_shrink(t, a, 1.0)
+    pilot b = add_sized(t, row, 200.0, 20.0)
+    flex_child_set_shrink(t, b, 1.0)
+    layout_root(t, root, 300.0, 50.0)
+    snap("row shrink even", t, root, "[0:1] Box [B] c=(300..300, 50..50) -> sz=(300.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(300..300, 50..50) -> sz=(300.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(150..150, 0..50) -> sz=(150.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(150..150, 0..50) -> sz=(150.0, 20.0) @(150.0, 0.0)\n")
+}
+
+-- Weighted shrink with a rigid child: 200 (shrink 1), 100 (shrink 2), 50
+-- (rigid) in 300: overflow 50, weights 200 and 200 -> 175 and 75; rigid 50 stays.
+task shrink_weighted() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 200.0, 20.0)
+    flex_child_set_shrink(t, a, 1.0)
+    pilot b = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, b, 2.0)
+    add_sized(t, row, 50.0, 20.0)
+    layout_root(t, root, 300.0, 50.0)
+    snap("row shrink weighted", t, root, "[0:1] Box [B] c=(300..300, 50..50) -> sz=(300.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(300..300, 50..50) -> sz=(300.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(175..175, 0..50) -> sz=(175.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(75..75, 0..50) -> sz=(75.0, 20.0) @(175.0, 0.0)\n" + "    [4:1] Box [B] c=(0..inf, 0..50) -> sz=(50.0, 20.0) @(250.0, 0.0)\n")
+}
+
+-- A child that would shrink below 0 freezes at 0 and its unmet share goes
+-- to the others (CSS flex): 100 (shrink 4) and 100 (shrink 1) in 50. Overflow
+-- 150, weights 400 and 100: a gives back 120 > 100, freezes at 0; the other
+-- 50 comes out of b -> 50.
+task shrink_past_zero() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, a, 4.0)
+    pilot b = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, b, 1.0)
+    layout_root(t, root, 50.0, 50.0)
+    snap("row shrink past zero", t, root, "[0:1] Box [B] c=(50..50, 50..50) -> sz=(50.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(50..50, 50..50) -> sz=(50.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..0, 0..50) -> sz=(0.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(50..50, 0..50) -> sz=(50.0, 20.0) @(0.0, 0.0)\n")
+}
+
+-- Freezing cascades: 100 (shrink 8), 100 (shrink 3), 100 (shrink 1) and a
+-- rigid 10 in 70. Overflow 240, weights 1200: ratio 0.2 freezes only the
+-- first (0.2 * 8 > 1). Then 140 over 400 = 0.35 freezes the second
+-- (0.35 * 3 > 1). Then 40 over 100 = 0.4 -> the third ends at 60.
+task shrink_cascade() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, a, 8.0)
+    pilot b = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, b, 3.0)
+    pilot c = add_sized(t, row, 100.0, 20.0)
+    flex_child_set_shrink(t, c, 1.0)
+    pilot r = add_sized(t, row, 10.0, 20.0)
+    layout_root(t, root, 70.0, 50.0)
+    test_assert("first frozen at 0", node_width(t, a) == 0.0)
+    test_assert("second frozen at 0", node_width(t, b) == 0.0)
+    test_assert("third takes the rest", node_width(t, c) == 60.0)
+    test_assert("rigid child ends at the edge", node_x(t, r) == 60.0)
+}
+
+-- Baseline row: "Ab" (16x16, ascent 12), "Big" (adv 16, line 32, ascent 24 ->
+-- 48x32), box 20x10 (no baseline: its bottom). max ascent 24 -> y = 12, 0, 14.
+task baseline_row() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    add_text(t, row, "Ab")
+    pilot big = add_text(t, row, "Big")
+    text_set_metrics(t, big, 16.0, 32.0, 24.0)
+    add_sized(t, row, 20.0, 10.0)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row baseline", t, root, HEAD_400x100 + "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] TextLeaf(\"Ab\") c=(0..inf, 0..100) -> sz=(16.0, 16.0) @(0.0, 12.0)\n" + "    [3:1] TextLeaf(\"Big\") c=(0..inf, 0..100) -> sz=(48.0, 32.0) @(16.0, 0.0)\n" + "    [4:1] Box [B] c=(0..inf, 0..100) -> sz=(20.0, 10.0) @(64.0, 14.0)\n")
+}
+
+-- Baseline grows a loose row: "Ab" (16x16, ascent 12) and "x" (line 40,
+-- ascent 10): max ascent 12, max descent max(4, 30) = 30 -> cross 42 > the
+-- tallest child (40). y = 12 - 12 = 0 and 12 - 10 = 2.
+task baseline_grows_cross() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    flex_set_main_size(t, row, MAIN_SIZE_MIN)
+    add_text(t, row, "Ab")
+    pilot x = add_text(t, row, "x")
+    text_set_metrics(t, x, 8.0, 40.0, 10.0)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row baseline grows cross", t, root, HEAD_400x100 + "  [1:1] Flex(Row) c=(0..400, 0..100) -> sz=(24.0, 42.0) @(0.0, 0.0)\n" + "    [2:1] TextLeaf(\"Ab\") c=(0..inf, 0..100) -> sz=(16.0, 16.0) @(0.0, 0.0)\n" + "    [3:1] TextLeaf(\"x\") c=(0..inf, 0..100) -> sz=(8.0, 40.0) @(16.0, 2.0)\n")
+}
+
+-- Margins: 5 left/right on the first child: it is offered 0..inf (inf - 10
+-- stays inf), occupies 60 and sits at x = 5; the next starts at 60.
+task row_margins() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 50.0, 20.0)
+    node_set_margin(t, a, 0.0, 5.0, 0.0, 5.0)
+    add_sized(t, row, 50.0, 20.0)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row margins", t, root, HEAD_400x100 + "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(50.0, 20.0) @(5.0, 0.0)\n" + "    [3:1] Box [B] c=(0..inf, 0..100) -> sz=(50.0, 20.0) @(60.0, 0.0)\n")
+}
+
+-- Row padding 10: children see the 380x80 content box and shift by (10, 10).
+task row_padding() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    node_set_padding_all(t, row, 10.0)
+    add_sized(t, row, 50.0, 20.0)
+    add_sized(t, row, 50.0, 20.0)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row padding", t, root, HEAD_400x100 + "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..80) -> sz=(50.0, 20.0) @(10.0, 10.0)\n" + "    [3:1] Box [B] c=(0..inf, 0..80) -> sz=(50.0, 20.0) @(60.0, 10.0)\n")
+}
+
+-- Aspect ratio 2 in a row (unbounded main): width comes from the 100 cross
+-- max: h = 100, w = 200.
+task aspect_in_row() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_box(t, row)
+    box_set_aspect_ratio(t, a, 2.0)
+    layout_root(t, root, 400.0, 100.0)
+    snap("row aspect child", t, root, HEAD_400x100 + "  [1:1] Flex(Row) [B] c=(400..400, 100..100) -> sz=(400.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n")
+}
+
+-- Overflow without shrink: children keep their size and run past the end.
+task overflow_rigid() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_main_align(t, row, MAIN_CENTER)
+    add_sized(t, row, 80.0, 20.0)
+    add_sized(t, row, 80.0, 20.0)
+    layout_root(t, root, 100.0, 50.0)
+    snap("row overflow rigid", t, root, "[0:1] Box [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..50) -> sz=(80.0, 20.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(0..inf, 0..50) -> sz=(80.0, 20.0) @(80.0, 0.0)\n")
+}
+
+task main() {
+    main_aligns()
+    cross_aligns()
+    cross_stretch()
+    main_size_min_and_max()
+    grow_tight()
+    grow_loose()
+    grow_with_gap()
+    column_grow()
+    column_cross_center()
+    column_main_end()
+    shrink_past_zero()
+    shrink_cascade()
+    shrink_even()
+    shrink_weighted()
+    baseline_row()
+    baseline_grows_cross()
+    row_margins()
+    row_padding()
+    aspect_in_row()
+    overflow_rigid()
+}

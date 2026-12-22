@@ -1,0 +1,234 @@
+-- ScrollViewport snapshots (docs/04 §5.6), derived by hand: content is
+-- unbounded along the scroll axis and tight across it; the viewport fills
+-- its bounded parent; the offset clamps to [0, content - viewport].
+use std::test::{test_assert, test_assert_int}
+use photon_core::{f_infinity}
+use self::tree::{LayoutTree, box_set_height, node_set_margin, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, scroll_new, append_child, destroy_subtree, node_child_at, flex_child_set_grow, scroll_set_fill_viewport, scroll_content_w, scroll_content_h, scroll_offset_y, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, AXIS_H, AXIS_V, AXIS_BOTH, FIT_TIGHT}
+use self::layout::{layout_root, scroll_set_offset, flush_layout, layout_diag_count, layout_diag_code, layout_diag_text, layout_diag_clear, DIAG_UNBOUNDED_FLEX}
+use self::dump::{layout_snapshot_matches}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+fixed pilot HEAD_200x100: word = "[0:1] Box [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n"
+
+-- Five 50x40 boxes in a column inside a vertical 200x100 viewport. The
+-- column is offered 200..200 x 0..inf, so MainAxisSize.Max falls back to the
+-- children (5 x 40 = 200) and the cross axis is the tight 200. The content
+-- is a boundary: the viewport is bounded, so it does not use the content size.
+task five_rows(t: LayoutTree, offset: num) -> int {
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, root, sc)
+    pilot col = column_new(t)
+    append_child(t, sc, col)
+    for each k in 0..5 {
+        add_sized(t, col, 50.0, 40.0)
+    }
+    scroll_set_offset(t, sc, 0.0, offset)
+    layout_root(t, root, 200.0, 100.0)
+    give back root
+}
+
+task rows_dump(off: word, col_y: word) -> word {
+    pilot k = "] Box [B] c=(0..200, 0..inf) -> sz=(50.0, 40.0) @(0.0, "
+    give back HEAD_200x100 + "  [1:1] ScrollViewport(V, off=" + off + ") [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Flex(Column) [B] c=(200..200, 0..inf) -> sz=(200.0, 200.0) @(0.0, " + col_y + ")\n" + "      [3:1" + k + "0.0)\n" + "      [4:1" + k + "40.0)\n" + "      [5:1" + k + "80.0)\n" + "      [6:1" + k + "120.0)\n" + "      [7:1" + k + "160.0)\n"
+}
+
+task vertical_unbounded_content() -> void {
+    pilot t = layout_tree_new()
+    pilot root = five_rows(t, 0.0)
+    snap("scroll vertical content", t, root, rows_dump("0.0", "0.0"))
+    test_assert("content height 200", scroll_content_h(t, node_child_at(t, root, 0)) == 200.0)
+    test_assert("content width 200", scroll_content_w(t, node_child_at(t, root, 0)) == 200.0)
+}
+
+-- Offset 150 clamps to 200 - 100 = 100; the content moves to y = -100.
+task offset_clamps() -> void {
+    pilot t = layout_tree_new()
+    pilot root = five_rows(t, 150.0)
+    snap("scroll offset clamps", t, root, rows_dump("100.0", "-100.0"))
+}
+
+-- Negative offsets clamp to 0.
+task negative_offset_clamps() -> void {
+    pilot t = layout_tree_new()
+    pilot root = five_rows(t, -20.0)
+    snap("scroll negative offset clamps", t, root, rows_dump("0.0", "0.0"))
+}
+
+-- Scrolling after layout is paint-only: the content moves to y = -30 and no
+-- node is laid out again.
+task scroll_without_relayout() -> void {
+    pilot t = layout_tree_new()
+    pilot root = five_rows(t, 0.0)
+    reset_layout_counts(t)
+    pilot sc = node_child_at(t, root, 0)
+    scroll_set_offset(t, sc, 0.0, 30.0)
+    layout_root(t, root, 200.0, 100.0)
+    snap("scroll set offset", t, root, rows_dump("30.0", "-30.0"))
+    test_assert_int("no relayout on scroll", 0, subtree_layout_count(t, root))
+}
+
+-- Horizontal: a row of three 60x20 boxes in a 100x50 viewport. The row is
+-- offered 0..inf x 50..50: width = 180 (Max falls back on unbounded main),
+-- height = clamp(20, 50, 50) = 50.
+task horizontal() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_H)
+    append_child(t, root, sc)
+    pilot row = row_new(t)
+    append_child(t, sc, row)
+    for each k in 0..3 {
+        add_sized(t, row, 60.0, 20.0)
+    }
+    scroll_set_offset(t, sc, 500.0, 0.0)
+    layout_root(t, root, 100.0, 50.0)
+    pilot k = "] Box [B] c=(0..inf, 0..50) -> sz=(60.0, 20.0) @("
+    -- offset 500 clamps to 180 - 100 = 80
+    snap("scroll horizontal", t, root, "[0:1] Box [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] ScrollViewport(H, off=80.0) [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Flex(Row) [B] c=(0..inf, 50..50) -> sz=(180.0, 50.0) @(-80.0, 0.0)\n" + "      [3:1" + k + "0.0, 0.0)\n" + "      [4:1" + k + "60.0, 0.0)\n" + "      [5:1" + k + "120.0, 0.0)\n")
+}
+
+-- A flex_grow child inside a horizontal scroll gets an unbounded main axis:
+-- a structured UnboundedConstraintError is logged and the child falls back
+-- to its intrinsic size (an empty box: 0 x 0), never infinity.
+task unbounded_flex_diagnostic() -> void {
+    layout_diag_clear()
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_H)
+    append_child(t, root, sc)
+    pilot row = row_new(t)
+    append_child(t, sc, row)
+    add_sized(t, row, 60.0, 20.0)
+    pilot g = add_box(t, row)
+    flex_child_set_grow(t, g, 1.0, FIT_TIGHT)
+    layout_root(t, root, 100.0, 50.0)
+    snap("scroll unbounded flex fallback", t, root, "[0:1] Box [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "  [1:1] ScrollViewport(H, off=0.0) [B] c=(100..100, 50..50) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "    [2:1] Flex(Row) [B] c=(0..inf, 50..50) -> sz=(60.0, 50.0) @(0.0, 0.0)\n" + "      [3:1] Box [B] c=(0..inf, 0..50) -> sz=(60.0, 20.0) @(0.0, 0.0)\n" + "      [4:1] Box c=(0..inf, 0..50) -> sz=(0.0, 0.0) @(60.0, 0.0)\n")
+    test_assert_int("one diagnostic", 1, layout_diag_count())
+    test_assert_int("diagnostic code", DIAG_UNBOUNDED_FLEX, layout_diag_code(0))
+    test_assert("diagnostic text", layout_diag_text(0) == "UnboundedConstraintError \{ node_id: #4v1, axis: horizontal, parent_id: #2v1 }")
+}
+
+-- fill_viewport: content min height = viewport height. A column with one
+-- 50x40 box is offered 200..200 x 100..inf -> 200 x 100.
+task fill_viewport() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, root, sc)
+    scroll_set_fill_viewport(t, sc, true)
+    pilot col = column_new(t)
+    append_child(t, sc, col)
+    add_sized(t, col, 50.0, 40.0)
+    layout_root(t, root, 200.0, 100.0)
+    snap("scroll fill viewport", t, root, HEAD_200x100 + "  [1:1] ScrollViewport(V, off=0.0) [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Flex(Column) [B] c=(200..200, 100..inf) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "      [3:1] Box [B] c=(0..200, 0..inf) -> sz=(50.0, 40.0) @(0.0, 0.0)\n")
+}
+
+-- A vertical viewport inside a column (unbounded height): it shrink-wraps
+-- its content height. The 50x40 box is offered 300..300 x 0..inf -> 300x40.
+-- The viewport uses its content size here, so the content is no boundary
+-- reason by itself (it is one anyway: its own size is tight).
+task viewport_in_unbounded_parent() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, col, sc)
+    add_sized(t, sc, 50.0, 40.0)
+    layout_root(t, root, 300.0, 300.0)
+    snap("scroll in unbounded parent", t, root, "[0:1] Box [B] c=(300..300, 300..300) -> sz=(300.0, 300.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column) [B] c=(300..300, 300..300) -> sz=(300.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] ScrollViewport(V, off=0.0) c=(0..300, 0..inf) -> sz=(300.0, 40.0) @(0.0, 0.0)\n" + "      [3:1] Box [B] c=(300..300, 0..inf) -> sz=(300.0, 40.0) @(0.0, 0.0)\n")
+}
+
+-- Both axes: content offered 0..inf x 0..inf. A 300x250 box in 200x100,
+-- offset (500, 500) clamps to (100, 150).
+task both_axes() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_BOTH)
+    append_child(t, root, sc)
+    add_sized(t, sc, 300.0, 250.0)
+    scroll_set_offset(t, sc, 500.0, 500.0)
+    layout_root(t, root, 200.0, 100.0)
+    snap("scroll both axes", t, root, HEAD_200x100 + "  [1:1] ScrollViewport(Both, off=(100.0, 150.0)) [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..inf, 0..inf) -> sz=(300.0, 250.0) @(-100.0, -150.0)\n")
+}
+
+-- Content shrinks while scrolled to the end: removing three rows marks the
+-- column (a boundary: the viewport does not use its size), the flush relays
+-- out the column alone, and the viewport re-clamps the offset 100 -> 0
+-- (content 80 < viewport 100) without being laid out itself.
+task content_shrink_reclamps() -> void {
+    pilot t = layout_tree_new()
+    pilot root = five_rows(t, 100.0)
+    pilot sc = node_child_at(t, root, 0)
+    pilot col = node_child_at(t, sc, 0)
+    reset_layout_counts(t)
+    destroy_subtree(t, node_child_at(t, col, 4))
+    destroy_subtree(t, node_child_at(t, col, 3))
+    destroy_subtree(t, node_child_at(t, col, 2))
+    test_assert_int("one boundary ran", 1, flush_layout(t))
+    pilot k = "] Box [B] c=(0..200, 0..inf) -> sz=(50.0, 40.0) @(0.0, "
+    snap("scroll content shrink re-clamps", t, root, HEAD_200x100 + "  [1:1] ScrollViewport(V, off=0.0) [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Flex(Column) [B] c=(200..200, 0..inf) -> sz=(200.0, 80.0) @(0.0, 0.0)\n" + "      [3:1" + k + "0.0)\n" + "      [4:1" + k + "40.0)\n")
+    test_assert_int("viewport not relaid out", 0, node_layout_count(t, sc))
+    test_assert_int("root not relaid out", 0, node_layout_count(t, root))
+    test_assert_int("column relaid out once", 1, node_layout_count(t, col))
+    test_assert("content height 80", scroll_content_h(t, sc) == 80.0)
+    test_assert("offset re-clamped", scroll_offset_y(t, sc) == 0.0)
+}
+
+-- NaN is not an offset: it counts as 0 on its axis, before and after layout.
+task nan_offset_is_zero() -> void {
+    pilot t = layout_tree_new()
+    pilot nan = f_infinity() - f_infinity()
+    pilot root = five_rows(t, nan)
+    pilot sc = node_child_at(t, root, 0)
+    test_assert("NaN before layout", scroll_offset_y(t, sc) == 0.0)
+    scroll_set_offset(t, sc, 0.0, 30.0)
+    test_assert("30 is kept", scroll_offset_y(t, sc) == 30.0)
+    scroll_set_offset(t, sc, nan, nan)
+    test_assert("NaN after layout", scroll_offset_y(t, sc) == 0.0)
+    snap("scroll NaN offset", t, root, rows_dump("0.0", "0.0"))
+    -- infinity means "to the end"
+    scroll_set_offset(t, sc, 0.0, f_infinity())
+    test_assert("infinite offset clamps to the end", scroll_offset_y(t, sc) == 100.0)
+}
+
+-- Margins wider than the viewport: the content's margin box is clamped to
+-- the 100 it was offered. A flush of the content alone must report the same
+-- content width as the full layout did.
+task flush_keeps_margin_clamp() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, root, sc)
+    pilot content = add_box(t, sc)
+    node_set_margin(t, content, 5.0, 60.0, 5.0, 60.0)
+    pilot tall = add_sized(t, content, 10.0, 40.0)
+    layout_root(t, root, 100.0, 100.0)
+    test_assert("content width is the viewport's", scroll_content_w(t, sc) == 100.0)
+    test_assert("content height 40 + 10", scroll_content_h(t, sc) == 50.0)
+    box_set_height(t, tall, 70.0)
+    reset_layout_counts(t)
+    test_assert_int("the content ran alone", 1, flush_layout(t))
+    test_assert_int("viewport not laid out", 0, node_layout_count(t, sc))
+    test_assert("same content width after a flush", scroll_content_w(t, sc) == 100.0)
+    test_assert("content height 70 + 10", scroll_content_h(t, sc) == 80.0)
+}
+
+task main() {
+    nan_offset_is_zero()
+    flush_keeps_margin_clamp()
+    vertical_unbounded_content()
+    offset_clamps()
+    negative_offset_clamps()
+    scroll_without_relayout()
+    horizontal()
+    unbounded_flex_diagnostic()
+    fill_viewport()
+    viewport_in_unbounded_parent()
+    both_axes()
+    content_shrink_reclamps()
+}

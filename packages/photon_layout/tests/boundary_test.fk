@@ -1,0 +1,387 @@
+-- Relayout boundaries and incremental flushing (docs/04 §4, Gate 1D).
+use std::test::{test_assert, test_assert_int}
+use photon_core::{handle_make}
+use self::tree::{LayoutTree, box_set_width, box_set_width_percent, box_set_width_auto, box_set_limits, box_set_aspect_ratio, box_set_height, flex_set_cross_align, text_set_metrics, CROSS_BASELINE, CROSS_START, CROSS_END, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, stack_new, append_child, box_set_size, node_set_align, flex_set_gap, text_set, node_child_at, destroy_subtree, positioned_left, positioned_top, node_layout_count, subtree_layout_count, reset_layout_counts, node_is_boundary, node_needs_layout, node_relayout_boundary, dirty_boundary_count, mark_needs_layout, node_width, node_height, node_x, node_y, node_baseline, text_measure_count}
+use self::layout::{layout_root, flush_layout}
+use self::dump::{layout_snapshot_matches}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+-- A fixed-size card (300x100, align top-left) holding a loose column of a
+-- title and a body text. The column and texts are not boundaries; the card
+-- is (its own size is tight: sized by parent).
+task add_card(t: LayoutTree, parent: int, title: word, body: word) -> int {
+    pilot card = add_box(t, parent)
+    box_set_size(t, card, 300.0, 100.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot col = column_new(t)
+    append_child(t, card, col)
+    add_text(t, col, title)
+    add_text(t, col, body)
+    give back card
+}
+
+-- Root 800x600 -> Column gap 8 -> three cards. Card 2's body changes:
+-- mark(body) -> column (no boundary) -> card 2 (boundary): one queued
+-- boundary. The flush lays out card 2, its column and the body only.
+task proof_fixed_card() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_gap(t, col, 8.0)
+    pilot c1 = add_card(t, col, "one", "first body")
+    pilot c2 = add_card(t, col, "two", "second body")
+    pilot c3 = add_card(t, col, "three", "third body")
+    layout_root(t, root, 800.0, 600.0)
+    pilot inner2 = node_child_at(t, c2, 0)
+    pilot title2 = node_child_at(t, inner2, 0)
+    pilot body2 = node_child_at(t, inner2, 1)
+    test_assert("card is a boundary", node_is_boundary(t, c2))
+    test_assert("card column is not", not node_is_boundary(t, inner2))
+    test_assert("body is not", not node_is_boundary(t, body2))
+    test_assert("body's boundary is the card", node_relayout_boundary(t, body2) == c2)
+
+    reset_layout_counts(t)
+    text_set(t, body2, "a much longer second body")
+    test_assert_int("one dirty boundary queued", 1, dirty_boundary_count())
+    test_assert("card marked", node_needs_layout(t, c2))
+    test_assert("outer column clean", not node_needs_layout(t, col))
+    test_assert("root clean", not node_needs_layout(t, root))
+    test_assert_int("flush ran one boundary", 1, flush_layout(t))
+
+    -- The Gate 1D proof: nothing outside the card was laid out.
+    test_assert_int("root layout_count 0", 0, node_layout_count(t, root))
+    test_assert_int("outer column layout_count 0", 0, node_layout_count(t, col))
+    test_assert_int("sibling card 1 subtree 0", 0, subtree_layout_count(t, c1))
+    test_assert_int("sibling card 3 subtree 0", 0, subtree_layout_count(t, c3))
+    test_assert_int("card 2 relaid out once", 1, node_layout_count(t, c2))
+    test_assert_int("card 2 column once", 1, node_layout_count(t, inner2))
+    test_assert_int("changed body once", 1, node_layout_count(t, body2))
+    test_assert_int("unchanged title cache hit", 0, node_layout_count(t, title2))
+    test_assert_int("card 2 subtree total 3", 3, subtree_layout_count(t, c2))
+    test_assert_int("queue drained", 0, dirty_boundary_count())
+
+    -- The result is the same as a full layout would give: body is now
+    -- 25 chars = 200 wide; the card keeps 300x100; nothing else moves.
+    -- Root tight 800x600 -> column (tight, [B]); cards offered 0..800 x
+    -- 0..inf, at y 0, 108, 216; card columns offered 0..300 x 0..100.
+    snap("proof dump after incremental relayout", t, root, "[0:1] Box [B] c=(800..800, 600..600) -> sz=(800.0, 600.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Column, gap=8) [B] c=(800..800, 600..600) -> sz=(800.0, 600.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..800, 0..inf) -> sz=(300.0, 100.0) @(0.0, 0.0)\n" + "      [3:1] Flex(Column) c=(0..300, 0..100) -> sz=(80.0, 100.0) @(0.0, 0.0)\n" + "        [4:1] TextLeaf(\"one\") c=(0..300, 0..inf) -> sz=(24.0, 16.0) @(0.0, 0.0)\n" + "        [5:1] TextLeaf(\"first body\") c=(0..300, 0..inf) -> sz=(80.0, 16.0) @(0.0, 16.0)\n" + "    [6:1] Box [B] c=(0..800, 0..inf) -> sz=(300.0, 100.0) @(0.0, 108.0)\n" + "      [7:1] Flex(Column) c=(0..300, 0..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "        [8:1] TextLeaf(\"two\") c=(0..300, 0..inf) -> sz=(24.0, 16.0) @(0.0, 0.0)\n" + "        [9:1] TextLeaf(\"a much longer second ...\") c=(0..300, 0..inf) -> sz=(200.0, 16.0) @(0.0, 16.0)\n" + "    [10:1] Box [B] c=(0..800, 0..inf) -> sz=(300.0, 100.0) @(0.0, 216.0)\n" + "      [11:1] Flex(Column) c=(0..300, 0..100) -> sz=(80.0, 100.0) @(0.0, 0.0)\n" + "        [12:1] TextLeaf(\"three\") c=(0..300, 0..inf) -> sz=(40.0, 16.0) @(0.0, 0.0)\n" + "        [13:1] TextLeaf(\"third body\") c=(0..300, 0..inf) -> sz=(80.0, 16.0) @(0.0, 16.0)\n")
+}
+
+-- Without a boundary in between, a change climbs to the root. Root (aligned,
+-- so the column is loose) -> column -> texts A and B. Changing A relays out
+-- root, column and A; B keeps its constraints and is a cache hit.
+task climbs_to_root() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    pilot a = add_text(t, col, "aaaa")
+    pilot b = add_text(t, col, "bb")
+    layout_root(t, root, 400.0, 300.0)
+    test_assert("loose column is no boundary", not node_is_boundary(t, col))
+    reset_layout_counts(t)
+    text_set(t, a, "a")
+    test_assert_int("root queued", 1, flush_layout(t))
+    test_assert_int("root once", 1, node_layout_count(t, root))
+    test_assert_int("column once", 1, node_layout_count(t, col))
+    test_assert_int("A once", 1, node_layout_count(t, a))
+    test_assert_int("B cache hit", 0, node_layout_count(t, b))
+    -- MainAxisSize.Max keeps the loose column at 300 tall; its width follows
+    -- the widest text: 16 (B) now that A is 8.
+    test_assert("column width follows", node_width(t, col) == 16.0)
+}
+
+-- Two dirty boundaries, ancestor and descendant: the flush sorts by depth,
+-- runs the ancestor (the tight outer column) first, which relays out the
+-- dirty card on the way; the card's own queue entry is then clean and skipped.
+task ancestor_first() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    pilot c1 = add_card(t, col, "one", "first")
+    pilot c2 = add_card(t, col, "two", "second")
+    layout_root(t, root, 800.0, 600.0)
+    reset_layout_counts(t)
+    -- descendant first in the queue, ancestor second
+    text_set(t, node_child_at(t, node_child_at(t, c2, 0), 1), "changed")
+    flex_set_gap(t, col, 20.0)
+    test_assert_int("two queued", 2, dirty_boundary_count())
+    test_assert_int("only the ancestor ran", 1, flush_layout(t))
+    test_assert_int("column once", 1, node_layout_count(t, col))
+    test_assert_int("card 2 once, not twice", 1, node_layout_count(t, c2))
+    test_assert_int("card 1 cache hit", 0, node_layout_count(t, c1))
+    test_assert("card 2 moved by the new gap", node_y(t, c2) == 120.0)
+    test_assert_int("root untouched", 0, node_layout_count(t, root))
+}
+
+-- Destroying a node that sits in the dirty queue is safe (docs/07 §6.2).
+task destroyed_while_queued() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    pilot c1 = add_card(t, col, "one", "first")
+    pilot c2 = add_card(t, col, "two", "second")
+    layout_root(t, root, 800.0, 600.0)
+    text_set(t, node_child_at(t, node_child_at(t, c2, 0), 1), "changed")
+    test_assert_int("card 2 queued", 1, dirty_boundary_count())
+    destroy_subtree(t, c2)
+    -- the destroy marked the outer column (a boundary) too
+    test_assert_int("column relaid out, stale entry skipped", 1, flush_layout(t))
+    test_assert_int("stale card id reads -1", -1, node_layout_count(t, c2))
+    test_assert("card 1 still fine", node_height(t, c1) == 100.0)
+}
+
+-- A left+top Positioned child is a boundary (the stack does not use its
+-- size). Changing it relays out only the child.
+task positioned_is_boundary() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot st = stack_new(t)
+    append_child(t, root, st)
+    add_sized(t, st, 100.0, 100.0)
+    pilot p = add_text(t, st, "tip")
+    positioned_left(t, p, 10.0)
+    positioned_top(t, p, 10.0)
+    layout_root(t, root, 400.0, 300.0)
+    test_assert("positioned text is a boundary", node_is_boundary(t, p))
+    reset_layout_counts(t)
+    text_set(t, p, "a longer tip")
+    test_assert_int("one boundary", 1, flush_layout(t))
+    test_assert_int("stack untouched", 0, node_layout_count(t, st))
+    test_assert_int("text once", 1, node_layout_count(t, p))
+    test_assert("text grew", node_width(t, p) == 96.0)
+}
+
+-- Moving a boundary into a parent that uses its size clears the boundary:
+-- the positioned text, moved into a loose column, is laid out by the column
+-- and later edits climb past it.
+task reparent_clears_boundary() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot st = stack_new(t)
+    append_child(t, row, st)
+    add_sized(t, st, 50.0, 50.0)
+    pilot p = add_text(t, st, "tip")
+    positioned_left(t, p, 0.0)
+    positioned_top(t, p, 0.0)
+    pilot col = column_new(t)
+    append_child(t, row, col)
+    layout_root(t, root, 400.0, 300.0)
+    test_assert("boundary in the stack", node_is_boundary(t, p))
+    append_child(t, col, p)
+    test_assert("boundary cleared on move", not node_is_boundary(t, p))
+    test_assert("moved node dirty", node_needs_layout(t, p))
+    layout_root(t, root, 400.0, 300.0)
+    test_assert("not a boundary in the column", not node_is_boundary(t, p))
+    reset_layout_counts(t)
+    text_set(t, p, "tip tip")
+    flush_layout(t)
+    test_assert_int("edit climbs to the root", 1, node_layout_count(t, root))
+    test_assert("column wraps the new text", node_width(t, col) == 56.0)
+}
+
+-- Re-running layout_root with nothing dirty and the same size is O(1): the
+-- root is a cache hit and no node runs.
+task clean_frame_is_free() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    add_card(t, col, "one", "first")
+    layout_root(t, root, 800.0, 600.0)
+    reset_layout_counts(t)
+    layout_root(t, root, 800.0, 600.0)
+    test_assert_int("nothing ran", 0, subtree_layout_count(t, root))
+    -- marking a clean leaf whose ancestors are all clean queues its boundary
+    mark_needs_layout(t, handle_make(5, 1))
+    test_assert_int("card queued", 1, dirty_boundary_count())
+    flush_layout(t)
+    test_assert_int("measure cache: no re-measure for an unchanged text", 1, text_measure_count(t, handle_make(5, 1)))
+}
+
+-- A baseline-aligned Row reads its children's baselines. Card = fixed 100x40
+-- Box (a boundary: sized by parent) holding text "Ab" (ascent 12); next to
+-- it text "x" (ascent 12): both at y 0. Raising the card text's ascent to 24
+-- moves the card's baseline, so the Row must re-place "x" at 24 - 12 = 12
+-- even though the card itself is a boundary.
+task baseline_reaches_past_boundary() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 40.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot inner = add_text(t, card, "Ab")
+    pilot x = add_text(t, row, "x")
+    layout_root(t, root, 400.0, 100.0)
+    test_assert("card is a boundary", node_is_boundary(t, card))
+    test_assert("x at 0", node_y(t, x) == 0.0)
+    reset_layout_counts(t)
+    text_set_metrics(t, inner, 8.0, 30.0, 24.0)
+    test_assert_int("the row ran, not just the card", 1, flush_layout(t))
+    test_assert_int("row relaid out", 1, node_layout_count(t, row))
+    test_assert_int("root untouched", 0, node_layout_count(t, root))
+    test_assert("card stays at 0 (largest ascent)", node_y(t, card) == 0.0)
+    test_assert("x follows the new baseline", node_y(t, x) == 12.0)
+}
+
+-- Row (unbounded main axis) of `a` and a 20x10 sibling `b`; b.x == a's width.
+-- A fixed-size Box is a boundary (sized by its own config), so every setter
+-- that changes that config must re-run the parent, not just the Box.
+task expect_sibling_at(t: LayoutTree, b: int, x: num, name: word) -> void {
+    flush_layout(t)
+    test_assert(name, node_x(t, b) == x)
+}
+
+task sizing_setters_rerun_parent() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    pilot a = add_sized(t, row, 10.0, 10.0)
+    pilot b = add_sized(t, row, 20.0, 10.0)
+    layout_root(t, root, 200.0, 100.0)
+    test_assert("a is a boundary", node_is_boundary(t, a))
+    test_assert("b starts at 10", node_x(t, b) == 10.0)
+    box_set_width(t, a, 30.0)
+    expect_sibling_at(t, b, 30.0, "width 30 moves the sibling")
+    box_set_aspect_ratio(t, a, 2.0)
+    box_set_limits(t, a, 0.0, 80.0, 0.0, 100.0)
+    box_set_width_auto(t, a)
+    -- auto width: limits 0..80, height 10 is tight -> 80 wide, clamped by
+    -- the aspect ratio to 10 * 2 = 20
+    expect_sibling_at(t, b, 20.0, "aspect ratio moves the sibling")
+    box_set_height(t, a, 15.0)
+    expect_sibling_at(t, b, 30.0, "height through the ratio moves the sibling")
+    box_set_aspect_ratio(t, a, 0.0)
+    box_set_limits(t, a, 45.0, 45.0, 0.0, 100.0)
+    expect_sibling_at(t, b, 45.0, "limits move the sibling")
+}
+
+-- Column cross axis: a percent width is resolved against the column's 200;
+-- the centred column re-places the box when its share changes.
+task percent_setter_reruns_parent() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot col = column_new(t)
+    append_child(t, root, col)
+    flex_set_cross_align(t, col, CROSS_END)
+    pilot a = add_sized(t, col, 10.0, 10.0)
+    layout_root(t, root, 200.0, 100.0)
+    test_assert("fixed box at the end", node_x(t, a) == 190.0)
+    box_set_width_percent(t, a, 25.0)
+    flush_layout(t)
+    test_assert("25 percent of 200", node_width(t, a) == 50.0)
+    test_assert("re-placed at the end", node_x(t, a) == 150.0)
+}
+
+-- CROSS_START Row > card (fixed 100x60) > inner (fixed 80x40) > "Ab" (ascent
+-- 12). Nobody reads the baselines yet, so a new ascent of 24 relayouts the
+-- inner box alone. The baselines it forwards must still be refreshed: once
+-- the Row aligns baselines, the sibling text (ascent 12) sits at 24 - 12.
+task forwarded_baseline_refreshes() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_START)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 60.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot inner = add_box(t, card)
+    box_set_size(t, inner, 80.0, 40.0)
+    node_set_align(t, inner, -1.0, -1.0)
+    pilot tx = add_text(t, inner, "Ab")
+    pilot x = add_text(t, row, "x")
+    layout_root(t, root, 400.0, 100.0)
+    reset_layout_counts(t)
+    text_set_metrics(t, tx, 8.0, 30.0, 24.0)
+    test_assert_int("only the inner box ran", 1, flush_layout(t))
+    test_assert_int("card not laid out", 0, node_layout_count(t, card))
+    test_assert("inner baseline 24", node_baseline(t, inner) == 24.0)
+    test_assert("card forwards 24", node_baseline(t, card) == 24.0)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    flush_layout(t)
+    test_assert("x follows the forwarded baseline", node_y(t, x) == 12.0)
+}
+
+-- The same tree, but the ascent creeps up by less than LAYOUT_EPS per flush.
+-- The forwarded baseline must follow the sum, not stay at the first value.
+task tiny_baseline_moves_add_up() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_START)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 60.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot inner = add_box(t, card)
+    box_set_size(t, inner, 80.0, 40.0)
+    node_set_align(t, inner, -1.0, -1.0)
+    pilot tx = add_text(t, inner, "Ab")
+    layout_root(t, root, 400.0, 100.0)
+    pilot step = 0.00006103515625
+    for each k in 1..201 {
+        text_set_metrics(t, tx, 8.0, 16.0, 12.0 + step * k.to_num())
+        flush_layout(t)
+    }
+    pilot off = node_baseline(t, row) - (12.0 + step * 200.0)
+    test_assert("the row forwards the summed drift", off <= 0.0002 and off >= 0.0 - 0.0002)
+}
+
+-- A baseline Row reads the card's baseline, which comes from its text. The
+-- card also overlays an empty fixed box in front of the text; that box is a
+-- boundary outside the baseline chain. When it gains a text of its own
+-- (ascent 24), it becomes the card's first baseline and the Row must re-run.
+task new_baseline_source_reruns_row() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_BASELINE)
+    pilot card = add_box(t, row)
+    box_set_size(t, card, 100.0, 60.0)
+    node_set_align(t, card, -1.0, -1.0)
+    pilot front = add_box(t, card)
+    box_set_size(t, front, 80.0, 40.0)
+    node_set_align(t, front, -1.0, -1.0)
+    add_text(t, card, "Ab")
+    pilot x = add_text(t, row, "x")
+    layout_root(t, root, 400.0, 100.0)
+    test_assert("x at 0", node_y(t, x) == 0.0)
+    pilot tx = add_text(t, front, "Cd")
+    text_set_metrics(t, tx, 8.0, 30.0, 24.0)
+    flush_layout(t)
+    test_assert("card baseline 24", node_baseline(t, card) == 24.0)
+    test_assert("x follows the new source", node_y(t, x) == 12.0)
+    test_assert_int("nothing left queued", 0, dirty_boundary_count())
+}
+
+task main() {
+    sizing_setters_rerun_parent()
+    percent_setter_reruns_parent()
+    forwarded_baseline_refreshes()
+    tiny_baseline_moves_add_up()
+    new_baseline_source_reruns_row()
+    baseline_reaches_past_boundary()
+    proof_fixed_card()
+    climbs_to_root()
+    ancestor_first()
+    destroyed_while_queued()
+    positioned_is_boundary()
+    reparent_clears_boundary()
+    clean_frame_is_free()
+}

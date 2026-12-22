@@ -1,0 +1,148 @@
+-- Stack + Positioned snapshots (docs/04 §5.3), derived by hand.
+use std::test::{test_assert, test_assert_int}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, stack_new, row_new, append_child, box_set_height, node_set_align, positioned_left, positioned_top, positioned_right, positioned_bottom, positioned_width, positioned_height, flex_set_cross_align, node_is_boundary, CROSS_CENTER}
+use self::layout::{layout_root}
+use photon_core::{handle_make}
+use self::dump::{layout_snapshot_matches}
+
+-- The first node of a fresh tree: slot 0, generation 1.
+task first_id() -> int {
+    give back handle_make(0, 1)
+}
+
+task snap(name: word, t: LayoutTree, root: int, expected: word) -> void {
+    test_assert(name, layout_snapshot_matches(name, t, root, expected))
+}
+
+fixed pilot HEAD_400x300: word = "[0:1] Box [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n"
+
+-- Loose stack (root aligned top-left): non-positioned children 100x50 and
+-- 60x80 are offered the loosened 0..400 x 0..300; the stack wraps the
+-- biggest box: 100x80. Default alignment is top-left.
+task loose_stack(align: bool) -> LayoutTree {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot st = stack_new(t)
+    append_child(t, root, st)
+    if align { node_set_align(t, st, 0.0, 0.0) }
+    add_sized(t, st, 100.0, 50.0)
+    add_sized(t, st, 60.0, 80.0)
+    layout_root(t, root, 400.0, 300.0)
+    give back t
+}
+
+task sized_by_children() -> void {
+    pilot t = loose_stack(false)
+    snap("stack sized by children", t, first_id(), HEAD_400x300 + "  [1:1] Stack c=(0..400, 0..300) -> sz=(100.0, 80.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..400, 0..300) -> sz=(100.0, 50.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(0..400, 0..300) -> sz=(60.0, 80.0) @(0.0, 0.0)\n")
+}
+
+-- Centre alignment inside the 100x80 stack: (0, 15) and (20, 0).
+task aligned_center() -> void {
+    pilot t = loose_stack(true)
+    snap("stack align center", t, first_id(), HEAD_400x300 + "  [1:1] Stack c=(0..400, 0..300) -> sz=(100.0, 80.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..400, 0..300) -> sz=(100.0, 50.0) @(0.0, 15.0)\n" + "    [3:1] Box [B] c=(0..400, 0..300) -> sz=(60.0, 80.0) @(20.0, 0.0)\n")
+}
+
+-- Tight stack 400x300: a 200x100 base and positioned children:
+--  left 10 top 20 box 50x50 -> offered loose 0..400 x 0..300, at (10, 20);
+--  right 10 bottom 20 text "hey" (24x16) -> (400-10-24, 300-20-16) = (366, 264);
+--  left 10 right 30 top 0 height 40 auto box -> tight 360x40 at (10, 0).
+task positioned_anchors() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot st = stack_new(t)
+    append_child(t, root, st)
+    add_sized(t, st, 200.0, 100.0)
+    pilot a = add_sized(t, st, 50.0, 50.0)
+    positioned_left(t, a, 10.0)
+    positioned_top(t, a, 20.0)
+    pilot b = add_text(t, st, "hey")
+    positioned_right(t, b, 10.0)
+    positioned_bottom(t, b, 20.0)
+    pilot c = add_box(t, st)
+    positioned_left(t, c, 10.0)
+    positioned_right(t, c, 30.0)
+    positioned_top(t, c, 0.0)
+    positioned_height(t, c, 40.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("stack positioned anchors", t, root, HEAD_400x300 + "  [1:1] Stack [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..400, 0..300) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [3:1] Box [B] c=(0..400, 0..300) -> sz=(50.0, 50.0) @(10.0, 20.0)\n" + "    [4:1] TextLeaf(\"hey\") c=(0..400, 0..300) -> sz=(24.0, 16.0) @(366.0, 264.0)\n" + "    [5:1] Box [B] c=(360..360, 40..40) -> sz=(360.0, 40.0) @(10.0, 0.0)\n")
+}
+
+-- Width-only positioned child with centre alignment: tight width 100, its
+-- own height 30 -> 100x30 placed by alignment at ((400-100)/2, (300-30)/2).
+task positioned_width_aligned() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot st = stack_new(t)
+    append_child(t, root, st)
+    node_set_align(t, st, 0.0, 0.0)
+    pilot a = add_box(t, st)
+    box_set_height(t, a, 30.0)
+    positioned_width(t, a, 100.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("stack positioned width aligned", t, root, HEAD_400x300 + "  [1:1] Stack [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(100..100, 0..300) -> sz=(100.0, 30.0) @(150.0, 135.0)\n")
+}
+
+-- Only positioned children: the stack takes the biggest size (400x300) of
+-- its loose offer.
+task all_positioned() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    node_set_align(t, root, -1.0, -1.0)
+    pilot st = stack_new(t)
+    append_child(t, root, st)
+    pilot a = add_sized(t, st, 10.0, 10.0)
+    positioned_left(t, a, 5.0)
+    positioned_top(t, a, 5.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("stack all positioned", t, root, HEAD_400x300 + "  [1:1] Stack c=(0..400, 0..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] Box [B] c=(0..400, 0..300) -> sz=(10.0, 10.0) @(5.0, 5.0)\n")
+}
+
+-- top+bottom stretch with a left anchor: height tight 300 - 50 - 50 = 200.
+-- A left+top anchored child is a relayout boundary even when not tight.
+task positioned_top_bottom() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot st = stack_new(t)
+    append_child(t, root, st)
+    pilot a = add_text(t, st, "tall")
+    positioned_left(t, a, 0.0)
+    positioned_top(t, a, 50.0)
+    positioned_bottom(t, a, 50.0)
+    pilot b = add_text(t, st, "free")
+    positioned_left(t, b, 100.0)
+    positioned_top(t, b, 10.0)
+    layout_root(t, root, 400.0, 300.0)
+    snap("stack positioned top+bottom", t, root, HEAD_400x300 + "  [1:1] Stack [B] c=(400..400, 300..300) -> sz=(400.0, 300.0) @(0.0, 0.0)\n" + "    [2:1] TextLeaf(\"tall\") [B] c=(0..400, 200..200) -> sz=(32.0, 200.0) @(0.0, 50.0)\n" + "    [3:1] TextLeaf(\"free\") [B] c=(0..400, 0..300) -> sz=(32.0, 16.0) @(100.0, 10.0)\n")
+}
+
+-- Badge on an avatar inside a centred row: stack wraps the 40x40 avatar and
+-- sits at y = (100-40)/2 = 30; the 10x10 badge (right 0, top 0) is offered
+-- 0..40 x 0..40 and lands at (40-0-10, 0) = (30, 0); "online" follows at x 40,
+-- y = (100-16)/2 = 42.
+task badge_in_row() -> void {
+    pilot t = layout_tree_new()
+    pilot root = box_new(t)
+    pilot row = row_new(t)
+    append_child(t, root, row)
+    flex_set_cross_align(t, row, CROSS_CENTER)
+    pilot st = stack_new(t)
+    append_child(t, row, st)
+    add_sized(t, st, 40.0, 40.0)
+    pilot badge = add_sized(t, st, 10.0, 10.0)
+    positioned_right(t, badge, 0.0)
+    positioned_top(t, badge, 0.0)
+    add_text(t, row, "online")
+    layout_root(t, root, 200.0, 100.0)
+    snap("stack badge in row", t, root, "[0:1] Box [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "  [1:1] Flex(Row) [B] c=(200..200, 100..100) -> sz=(200.0, 100.0) @(0.0, 0.0)\n" + "    [2:1] Stack c=(0..inf, 0..100) -> sz=(40.0, 40.0) @(0.0, 30.0)\n" + "      [3:1] Box [B] c=(0..inf, 0..100) -> sz=(40.0, 40.0) @(0.0, 0.0)\n" + "      [4:1] Box [B] c=(0..40, 0..40) -> sz=(10.0, 10.0) @(30.0, 0.0)\n" + "    [5:1] TextLeaf(\"online\") c=(0..inf, 0..100) -> sz=(48.0, 16.0) @(40.0, 42.0)\n")
+}
+
+task main() {
+    sized_by_children()
+    aligned_center()
+    positioned_anchors()
+    positioned_width_aligned()
+    all_positioned()
+    positioned_top_bottom()
+    badge_in_row()
+}

@@ -1,0 +1,1120 @@
+-- photon_layout::layout: the single-pass box-constraint solver (docs/04 §1,
+-- §4, §5). Constraints go down, sizes go up, the parent sets positions.
+--
+-- Hot path: constraints travel as four nums and sizes come back through the
+-- node's own columns (sz_w/sz_h, and ow/oh/obl for the margin box the parent
+-- sees), so a layout pass allocates nothing.
+--
+-- Rules shared by every kind (documented choices beyond docs/04):
+-- * margin applies to any node: the parent deflates the constraints it
+--   offers by the margin and sees size + margin (clamped to what it offered).
+-- * padding applies to any kind except ScrollViewport: Box handles it in
+--   §5.1; Flex/Stack/Wrap/TextLeaf lay out inside the deflated constraints
+--   and their children shift by (left, top).
+-- * baseline: TextLeaf = ascent of its first line; Box / Stack = first child
+--   with one; Row = baseline-aligned max ascent, else the highest child
+--   baseline; Column = first child with one; Wrap / ScrollViewport = none.
+-- * A node is a relayout boundary when it is the root, its constraints are
+--   tight, its parent does not use its size, or it is sized by its parent
+--   (a Box whose own resolved constraints are tight, e.g. a fixed-size card,
+--   or a ScrollViewport bounded on both axes).
+
+use photon_core::{f_infinity, handle_index, handle_gen, slot_contains, handle_text}
+use self::tree::{LayoutTree, NODE_NULL, IDX_MASK, KIND_BOX, KIND_FLEX, KIND_STACK, KIND_WRAP, KIND_TEXT, KIND_SCROLL, FLAG_DIRTY_LAYOUT, FLAG_DIRTY_PAINT, FLAG_BOUNDARY, FLAG_LAID_OUT, FLAG_BASELINE_USED, DIM_PX, DIM_PERCENT, AXIS_H, AXIS_V, AXIS_BOTH, MAIN_START, MAIN_CENTER, MAIN_END, MAIN_SPACE_BETWEEN, MAIN_SPACE_AROUND, MAIN_SPACE_EVENLY, CROSS_START, CROSS_CENTER, CROSS_END, CROSS_STRETCH, CROSS_BASELINE, MAIN_SIZE_MAX, FIT_TIGHT, POS_LEFT, POS_TOP, POS_RIGHT, POS_BOTTOM, POS_WIDTH, POS_HEIGHT, g_inf, ln_self, ln_parent, ln_first, ln_next, ln_count, ln_depth, ln_kind, ln_flags, ln_layout_count, lc_min_w, lc_max_w, lc_min_h, lc_max_h, lc_uses, sz_w, sz_h, off_x, off_y, bl, ow, oh, obl, bl_src, cf_w_kind, cf_w, cf_h_kind, cf_h, cf_min_w, cf_max_w, cf_min_h, cf_max_h, cf_aspect, pad_t, pad_r, pad_b, pad_l, mar_t, mar_r, mar_b, mar_l, al_set, al_x, al_y, fx_dir, fx_main_align, fx_cross_align, fx_main_size, fx_gap, wr_run_spacing, wr_run_align, fc_grow, fc_shrink, fc_fit, wr_start, wr_rm, wr_rc, wr_rn, ps_mask, ps_l, ps_t, ps_r, ps_b, ps_w, ps_h, tx_text, tx_measurer, tx_adv, tx_line_h, tx_ascent, tx_max_lines, tx_rev, tx_c_rev, tx_c_maxw, tx_c_w, tx_c_h, tx_c_lines, tx_measure_count, sc_axis, sc_x, sc_y, sc_cw, sc_ch, sc_fill, dirty_q, mark_idx}
+use self::measure::{text_measure_dispatch, measured_w, measured_h, measured_lines}
+
+-- Flag set when the last perform found the node sized by its parent.
+fixed pilot FLAG_SIZED_BY_PARENT: int = 16
+
+-- Structured diagnostics (docs/04 §3 "Unbounded Constraint Guard").
+fixed pilot DIAG_UNBOUNDED_FLEX: int = 1
+fixed pilot DIAG_UNBOUNDED_PERCENT: int = 2
+fixed pilot DIAG_UNBOUNDED_ASPECT: int = 3
+fixed pilot DIAG_NONFINITE_SIZE: int = 4
+fixed pilot DIAG_UNBOUNDED_STACK: int = 5
+-- The log is a test aid; past this many entries new ones are dropped.
+fixed pilot DIAG_MAX: int = 256
+
+-- Fit tolerance for run / line breaking (sums of fractional sizes).
+fixed pilot LAYOUT_EPS: num = 0.0001
+
+pilot mut dg_code: List<int> = []
+pilot mut dg_node: List<int> = []
+pilot mut dg_parent: List<int> = []
+pilot mut dg_axis: List<int> = []
+pilot mut dg_print: bool = false
+
+-- perform_* report "sized by parent" here (set as their LAST step, because
+-- laying out children resets it).
+pilot mut g_sbp: bool = false
+-- distribute() results
+pilot mut g_lead: num = 0.0
+pilot mut g_between: num = 0.0
+
+-- ------------------------------------------------------------ diagnostics
+
+task diag(code: int, i: int, axis: int) -> void {
+    if dg_code.length() >= DIAG_MAX { give back }
+    dg_code.push(code)
+    dg_node.push(ln_self[i])
+    dg_parent.push(ln_parent[i])
+    dg_axis.push(axis)
+    if dg_print { say layout_diag_text(dg_code.length() - 1) }
+}
+
+task layout_diag_count() -> int {
+    give back dg_code.length()
+}
+
+task layout_diag_code(k: int) -> int {
+    if k < 0 or k >= dg_code.length() { give back 0 }
+    give back dg_code[k]
+}
+
+task layout_diag_node(k: int) -> int {
+    if k < 0 or k >= dg_code.length() { give back NODE_NULL }
+    give back dg_node[k]
+}
+
+task layout_diag_clear() -> void {
+    pilot e1: List<int> = []
+    dg_code = e1
+    pilot e2: List<int> = []
+    dg_node = e2
+    pilot e3: List<int> = []
+    dg_parent = e3
+    pilot e4: List<int> = []
+    dg_axis = e4
+}
+
+-- Print each diagnostic as it is logged (off by default).
+task layout_diag_set_print(on: bool) -> void {
+    dg_print = on
+}
+
+task diag_name(code: int) -> word {
+    if code == DIAG_UNBOUNDED_FLEX { give back "UnboundedConstraintError" }
+    if code == DIAG_UNBOUNDED_PERCENT { give back "UnboundedPercentError" }
+    if code == DIAG_UNBOUNDED_ASPECT { give back "UnboundedAspectRatioError" }
+    if code == DIAG_NONFINITE_SIZE { give back "NonFiniteSizeError" }
+    if code == DIAG_UNBOUNDED_STACK { give back "UnboundedStackError" }
+    give back "LayoutError"
+}
+
+task layout_diag_text(k: int) -> word {
+    if k < 0 or k >= dg_code.length() { give back "" }
+    pilot mut axis = "horizontal"
+    if dg_axis[k] == AXIS_V { axis = "vertical" }
+    give back diag_name(dg_code[k]) + " \{ node_id: " + handle_text(dg_node[k]) + ", axis: " + axis + ", parent_id: " + handle_text(dg_parent[k]) + " }"
+}
+
+-- ------------------------------------------------------------ helpers
+
+task clampn(v: num, lo: num, hi: num) -> num {
+    if v < lo { give back lo }
+    if v > hi { give back hi }
+    give back v
+}
+
+task maxn(a: num, b: num) -> num {
+    if a > b { give back a }
+    give back b
+}
+
+-- Leading space and between-space for MainAxisAlignment over n items.
+task distribute(align: int, rem: num, n: int) -> void {
+    g_lead = 0.0
+    g_between = 0.0
+    if n <= 0 { give back }
+    if align == MAIN_CENTER {
+        g_lead = rem * 0.5
+    } else if align == MAIN_END {
+        g_lead = rem
+    } else if align == MAIN_SPACE_BETWEEN {
+        if n > 1 { g_between = rem / (n - 1).to_num() }
+    } else if align == MAIN_SPACE_AROUND {
+        g_between = rem / n.to_num()
+        g_lead = g_between * 0.5
+    } else if align == MAIN_SPACE_EVENLY {
+        g_between = rem / (n + 1).to_num()
+        g_lead = g_between
+    }
+}
+
+-- Parent sets position: (x, y) is the margin-box corner.
+task place(ci: int, x: num, y: num) -> void {
+    off_x[ci] = x + mar_l[ci]
+    off_y[ci] = y + mar_t[ci]
+}
+
+-- The parent depends on ci's baseline: flag ci and, down the chain, every
+-- node its baseline comes from.
+task baseline_used(ci: int) -> void {
+    pilot mut cur = ci
+    repeat while cur >= 0 {
+        ln_flags[cur] = ln_flags[cur] | FLAG_BASELINE_USED
+        cur = bl_src[cur]
+    }
+}
+
+-- Lay out a child inside its margin. Writes ow/oh/obl (what the parent sees).
+task layout_child(ci: int, mnw: num, mxw: num, mnh: num, mxh: num, uses: bool) -> void {
+    pilot ml = mar_l[ci]
+    pilot mr = mar_r[ci]
+    pilot mt = mar_t[ci]
+    pilot mb = mar_b[ci]
+    if ml == 0.0 and mr == 0.0 and mt == 0.0 and mb == 0.0 {
+        layout_node(ci, mnw, mxw, mnh, mxh, uses)
+        ow[ci] = sz_w[ci]
+        oh[ci] = sz_h[ci]
+        obl[ci] = bl[ci]
+        give back
+    }
+    pilot mh = ml + mr
+    pilot mv = mt + mb
+    pilot imnw = maxn(0.0, mnw - mh)
+    pilot imnh = maxn(0.0, mnh - mv)
+    pilot mut imxw = g_inf
+    if mxw < g_inf { imxw = maxn(imnw, mxw - mh) }
+    pilot mut imxh = g_inf
+    if mxh < g_inf { imxh = maxn(imnh, mxh - mv) }
+    layout_node(ci, imnw, imxw, imnh, imxh, uses)
+    ow[ci] = clampn(sz_w[ci] + mh, mnw, mxw)
+    oh[ci] = clampn(sz_h[ci] + mv, mnh, mxh)
+    if bl[ci] >= 0.0 { obl[ci] = bl[ci] + mt } else { obl[ci] = -1.0 }
+}
+
+-- ------------------------------------------------------------ layout_node
+
+-- docs/04 §4.1 + §4.4. `uses` = parent_uses_size.
+task layout_node(i: int, mnw0: num, mxw0: num, mnh0: num, mxh0: num, uses: bool) -> void {
+    -- Sanitize (docs/07 §6.2): mins finite and >= 0, maxes >= mins.
+    pilot mut mnw = mnw0
+    pilot mut mxw = mxw0
+    pilot mut mnh = mnh0
+    pilot mut mxh = mxh0
+    if not (mnw >= 0.0) or mnw == g_inf { mnw = 0.0 }
+    if not (mnh >= 0.0) or mnh == g_inf { mnh = 0.0 }
+    if mxw != mxw { mxw = g_inf }
+    if mxh != mxh { mxh = g_inf }
+    if mxw < mnw { mxw = mnw }
+    if mxh < mnh { mxh = mnh }
+    pilot mut ui = 0
+    if uses { ui = 1 }
+    pilot f = ln_flags[i]
+    pilot tight = mnw == mxw and mnh == mxh
+    if (f & (FLAG_DIRTY_LAYOUT | FLAG_LAID_OUT)) == FLAG_LAID_OUT and lc_min_w[i] == mnw and lc_max_w[i] == mxw and lc_min_h[i] == mnh and lc_max_h[i] == mxh {
+        -- Cache hit: O(1). Only the boundary reason "parent uses size" may differ.
+        if lc_uses[i] != ui {
+            lc_uses[i] = ui
+            pilot b = ln_parent[i] == 0 or tight or not uses or (f & FLAG_SIZED_BY_PARENT) != 0
+            if b { ln_flags[i] = f | FLAG_BOUNDARY } else { ln_flags[i] = f & (0 - 1 - FLAG_BOUNDARY) }
+        }
+        give back
+    }
+    lc_min_w[i] = mnw
+    lc_max_w[i] = mxw
+    lc_min_h[i] = mnh
+    lc_max_h[i] = mxh
+    lc_uses[i] = ui
+    pilot kind = ln_kind[i]
+    g_sbp = false
+    if kind == KIND_BOX {
+        perform_box(i, mnw, mxw, mnh, mxh)
+    } else if kind == KIND_SCROLL {
+        perform_scroll(i, mnw, mxw, mnh, mxh)
+    } else {
+        perform_padded(i, kind, mnw, mxw, mnh, mxh)
+    }
+    pilot sbp = g_sbp
+    -- Invariant (docs/04 §1.4): finite, non-negative, never NaN.
+    pilot w = sz_w[i]
+    if w != w or w < 0.0 or w == g_inf {
+        diag(DIAG_NONFINITE_SIZE, i, AXIS_H)
+        sz_w[i] = mnw
+    }
+    pilot h = sz_h[i]
+    if h != h or h < 0.0 or h == g_inf {
+        diag(DIAG_NONFINITE_SIZE, i, AXIS_V)
+        sz_h[i] = mnh
+    }
+    pilot mut nf = (f | FLAG_LAID_OUT) & (0 - 1 - FLAG_DIRTY_LAYOUT - FLAG_BOUNDARY - FLAG_SIZED_BY_PARENT)
+    if ln_parent[i] == 0 or tight or not uses or sbp { nf = nf | FLAG_BOUNDARY }
+    if sbp { nf = nf | FLAG_SIZED_BY_PARENT }
+    ln_flags[i] = nf
+    ln_layout_count[i] = ln_layout_count[i] + 1
+}
+
+-- Flex / Stack / Wrap / TextLeaf inside their padding.
+task perform_padded(i: int, kind: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    pilot pl = pad_l[i]
+    pilot pr = pad_r[i]
+    pilot pt = pad_t[i]
+    pilot pb = pad_b[i]
+    if pl == 0.0 and pr == 0.0 and pt == 0.0 and pb == 0.0 {
+        perform_kind(i, kind, mnw, mxw, mnh, mxh)
+        give back
+    }
+    pilot ph = pl + pr
+    pilot pv = pt + pb
+    pilot imnw = maxn(0.0, mnw - ph)
+    pilot imnh = maxn(0.0, mnh - pv)
+    pilot mut imxw = g_inf
+    if mxw < g_inf { imxw = maxn(imnw, mxw - ph) }
+    pilot mut imxh = g_inf
+    if mxh < g_inf { imxh = maxn(imnh, mxh - pv) }
+    perform_kind(i, kind, imnw, imxw, imnh, imxh)
+    pilot sbp = g_sbp
+    sz_w[i] = clampn(sz_w[i] + ph, mnw, mxw)
+    sz_h[i] = clampn(sz_h[i] + pv, mnh, mxh)
+    if bl[i] >= 0.0 { bl[i] = bl[i] + pt }
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        off_x[ci] = off_x[ci] + pl
+        off_y[ci] = off_y[ci] + pt
+        c = ln_next[ci]
+    }
+    g_sbp = sbp
+}
+
+task perform_kind(i: int, kind: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    if kind == KIND_FLEX {
+        perform_flex(i, mnw, mxw, mnh, mxh)
+    } else if kind == KIND_TEXT {
+        perform_text(i, mnw, mxw, mnh, mxh)
+    } else if kind == KIND_STACK {
+        perform_stack(i, mnw, mxw, mnh, mxh)
+    } else if kind == KIND_WRAP {
+        perform_wrap(i, mnw, mxw, mnh, mxh)
+    }
+    -- These kinds are never sized by their parent; children reset g_sbp to
+    -- their own answer, so clear it after them.
+    g_sbp = false
+}
+
+-- ------------------------------------------------------------ Box (§5.1)
+
+task perform_box(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    -- 1. own constraints (limits, explicit size) enforced into the incoming ones
+    pilot mut omnw = cf_min_w[i]
+    pilot mut omxw = cf_max_w[i]
+    pilot mut omnh = cf_min_h[i]
+    pilot mut omxh = cf_max_h[i]
+    pilot wk = cf_w_kind[i]
+    if wk == DIM_PX {
+        omnw = cf_w[i]
+        omxw = cf_w[i]
+    } else if wk == DIM_PERCENT {
+        if mxw < g_inf {
+            pilot v = cf_w[i] * mxw / 100.0
+            omnw = v
+            omxw = v
+        } else {
+            diag(DIAG_UNBOUNDED_PERCENT, i, AXIS_H)
+        }
+    }
+    pilot hk = cf_h_kind[i]
+    if hk == DIM_PX {
+        omnh = cf_h[i]
+        omxh = cf_h[i]
+    } else if hk == DIM_PERCENT {
+        if mxh < g_inf {
+            pilot v = cf_h[i] * mxh / 100.0
+            omnh = v
+            omxh = v
+        } else {
+            diag(DIAG_UNBOUNDED_PERCENT, i, AXIS_V)
+        }
+    }
+    pilot mut amnw = clampn(omnw, mnw, mxw)
+    pilot mut amxw = clampn(omxw, mnw, mxw)
+    pilot mut amnh = clampn(omnh, mnh, mxh)
+    pilot mut amxh = clampn(omxh, mnh, mxh)
+    if amxw < amnw { amxw = amnw }
+    if amxh < amnh { amxh = amnh }
+    -- 2. aspect ratio (width / height), Flutter's RenderAspectRatio rules
+    pilot ar = cf_aspect[i]
+    if ar > 0.0 and not (amnw == amxw and amnh == amxh) {
+        pilot mut w = amxw
+        pilot mut h = 0.0
+        pilot mut ok_ar = true
+        if w < g_inf {
+            h = w / ar
+        } else if amxh < g_inf {
+            h = amxh
+            w = h * ar
+        } else {
+            diag(DIAG_UNBOUNDED_ASPECT, i, AXIS_H)
+            ok_ar = false
+        }
+        if ok_ar {
+            if w > amxw {
+                w = amxw
+                h = w / ar
+            }
+            if h > amxh {
+                h = amxh
+                w = h * ar
+            }
+            if w < amnw {
+                w = amnw
+                h = w / ar
+            }
+            if h < amnh {
+                h = amnh
+                w = h * ar
+            }
+            w = clampn(w, amnw, amxw)
+            h = clampn(h, amnh, amxh)
+            amnw = w
+            amxw = w
+            amnh = h
+            amxh = h
+        }
+    }
+    pilot sbp = amnw == amxw and amnh == amxh
+    -- 3. padding
+    pilot pl = pad_l[i]
+    pilot pt = pad_t[i]
+    pilot ph = pl + pad_r[i]
+    pilot pv = pt + pad_b[i]
+    pilot imnw = maxn(0.0, amnw - ph)
+    pilot imnh = maxn(0.0, amnh - pv)
+    pilot mut imxw = g_inf
+    if amxw < g_inf { imxw = maxn(imnw, amxw - ph) }
+    pilot mut imxh = g_inf
+    if amxh < g_inf { imxh = maxn(imnh, amxh - pv) }
+    -- 4. children (a Box overlays every child; usually there is one)
+    pilot aligned = al_set[i] != 0
+    pilot mut cmnw = imnw
+    pilot mut cmnh = imnh
+    if aligned {
+        cmnw = 0.0
+        cmnh = 0.0
+    }
+    pilot mut cw = 0.0
+    pilot mut ch = 0.0
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        layout_child(ci, cmnw, imxw, cmnh, imxh, true)
+        if ow[ci] > cw { cw = ow[ci] }
+        if oh[ci] > ch { ch = oh[ci] }
+        c = ln_next[ci]
+    }
+    pilot w = clampn(cw + ph, amnw, amxw)
+    pilot h = clampn(ch + pv, amnh, amxh)
+    sz_w[i] = w
+    sz_h[i] = h
+    pilot mut fx = 0.0
+    pilot mut fy = 0.0
+    if aligned {
+        fx = al_x[i] * 0.5 + 0.5
+        fy = al_y[i] * 0.5 + 0.5
+    }
+    pilot inner_w = w - ph
+    pilot inner_h = h - pv
+    pilot mut base = -1.0
+    pilot mut src = -1
+    c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        pilot y = pt + (inner_h - oh[ci]) * fy
+        place(ci, pl + (inner_w - ow[ci]) * fx, y)
+        if base < 0.0 and obl[ci] >= 0.0 {
+            base = y + obl[ci]
+            src = ci
+        }
+        c = ln_next[ci]
+    }
+    bl[i] = base
+    bl_src[i] = src
+    g_sbp = sbp
+}
+
+-- ------------------------------------------------------------ Flex (§5.2)
+
+task flex_layout_child(ci: int, horiz: bool, mlo: num, mhi: num, clo: num, chi: num) -> void {
+    if horiz {
+        layout_child(ci, mlo, mhi, clo, chi, true)
+    } else {
+        layout_child(ci, clo, chi, mlo, mhi, true)
+    }
+}
+
+-- How much a child gives back per unit of `flex_shrink * natural size`, so
+-- that the children together absorb `overflow`. A child with
+-- `ratio * shrink >= 1` would go below 0: it freezes at 0, and the overflow
+-- it could not absorb is spread over the rest (CSS flex "resolve flexible
+-- lengths"). The ratio only grows from round to round, so the frozen set
+-- only grows. Children with the same factor freeze in the same round, so there
+-- is at most one round per distinct flex_shrink. The rounds only add
+-- cached sizes and lay out nothing.
+task shrink_ratio(i: int, horiz: bool, overflow: num, weight: num) -> num {
+    pilot mut ratio = overflow / weight
+    pilot mut frozen = 0
+    repeat while true {
+        pilot mut left = overflow
+        pilot mut live = 0.0
+        pilot mut k = 0
+        pilot mut c = ln_first[i]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            pilot s = fc_shrink[ci]
+            if s > 0.0 and not (fc_grow[ci] > 0.0) {
+                pilot mut cm = oh[ci]
+                if horiz { cm = ow[ci] }
+                if ratio * s >= 1.0 {
+                    left = left - cm
+                    k += 1
+                } else {
+                    live = live + s * cm
+                }
+            }
+            c = ln_next[ci]
+        }
+        if k == frozen or not (live > 0.0) { give back ratio }
+        frozen = k
+        ratio = left / live
+    }
+    give back ratio
+}
+
+task perform_flex(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    pilot horiz = fx_dir[i] == AXIS_H
+    pilot mut mmin = mnw
+    pilot mut mmax = mxw
+    pilot mut cmin = mnh
+    pilot mut cmax = mxh
+    if not horiz {
+        mmin = mnh
+        mmax = mxh
+        cmin = mnw
+        cmax = mxw
+    }
+    pilot mut ca = fx_cross_align[i]
+    if ca == CROSS_BASELINE and not horiz { ca = CROSS_START }
+    pilot gap = fx_gap[i]
+    pilot n = ln_count[i]
+    pilot mut total_gaps = 0.0
+    if n > 1 { total_gaps = (n - 1).to_num() * gap }
+    pilot bounded = mmax < g_inf
+    pilot mut ccl = 0.0
+    if ca == CROSS_STRETCH and cmax < g_inf { ccl = cmax }
+    pilot cch = cmax
+    -- Pass 1: inflexible children, unbounded on the main axis.
+    pilot mut allocated = 0.0
+    pilot mut total_flex = 0.0
+    pilot mut shrink_w = 0.0
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        pilot g = fc_grow[ci]
+        if g > 0.0 and bounded {
+            total_flex = total_flex + g
+        } else {
+            if g > 0.0 {
+                if horiz { diag(DIAG_UNBOUNDED_FLEX, ci, AXIS_H) } else { diag(DIAG_UNBOUNDED_FLEX, ci, AXIS_V) }
+            }
+            flex_layout_child(ci, horiz, 0.0, g_inf, ccl, cch)
+            pilot mut cm = oh[ci]
+            if horiz { cm = ow[ci] }
+            allocated = allocated + cm
+            pilot s = fc_shrink[ci]
+            if s > 0.0 { shrink_w = shrink_w + s * cm }
+        }
+        c = ln_next[ci]
+    }
+    -- Shrink: give an overflow back from children with flex_shrink > 0.
+    if bounded and shrink_w > 0.0 and allocated + total_gaps > mmax + LAYOUT_EPS {
+        pilot ratio = shrink_ratio(i, horiz, allocated + total_gaps - mmax, shrink_w)
+        allocated = 0.0
+        c = ln_first[i]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            if not (fc_grow[ci] > 0.0) {
+                pilot mut cm = oh[ci]
+                if horiz { cm = ow[ci] }
+                pilot s = fc_shrink[ci]
+                if s > 0.0 {
+                    pilot target = maxn(0.0, cm - ratio * s * cm)
+                    flex_layout_child(ci, horiz, target, target, ccl, cch)
+                    if horiz { cm = ow[ci] } else { cm = oh[ci] }
+                }
+                allocated = allocated + cm
+            }
+            c = ln_next[ci]
+        }
+    }
+    -- Pass 2: flexible children share the free space.
+    if total_flex > 0.0 {
+        pilot free = maxn(0.0, mmax - allocated - total_gaps)
+        c = ln_first[i]
+        repeat while c != 0 {
+            pilot ci = c & IDX_MASK
+            pilot g = fc_grow[ci]
+            if g > 0.0 {
+                pilot share = free * g / total_flex
+                pilot mut lo = 0.0
+                if fc_fit[ci] == FIT_TIGHT { lo = share }
+                flex_layout_child(ci, horiz, lo, share, ccl, cch)
+                if horiz { allocated = allocated + ow[ci] } else { allocated = allocated + oh[ci] }
+            }
+            c = ln_next[ci]
+        }
+    }
+    -- Cross extent (and baseline extents for a baseline-aligned Row).
+    pilot mut max_cross = 0.0
+    pilot mut max_above = 0.0
+    pilot mut max_below = 0.0
+    c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        pilot mut cr = ow[ci]
+        if horiz { cr = oh[ci] }
+        if cr > max_cross { max_cross = cr }
+        if ca == CROSS_BASELINE {
+            baseline_used(ci)
+            pilot mut a = oh[ci]
+            if obl[ci] >= 0.0 { a = obl[ci] }
+            if a > max_above { max_above = a }
+            if oh[ci] - a > max_below { max_below = oh[ci] - a }
+        }
+        c = ln_next[ci]
+    }
+    if ca == CROSS_BASELINE and max_above + max_below > max_cross { max_cross = max_above + max_below }
+    -- Pass 3: own size, then positions.
+    pilot mut actual = allocated + total_gaps
+    if fx_main_size[i] == MAIN_SIZE_MAX and bounded { actual = mmax }
+    pilot self_main = clampn(actual, mmin, mmax)
+    pilot self_cross = clampn(max_cross, cmin, cmax)
+    distribute(fx_main_align[i], maxn(0.0, self_main - allocated - total_gaps), n)
+    pilot between = g_between
+    pilot mut cursor = g_lead
+    pilot mut base = -1.0
+    pilot mut src = -1
+    c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        pilot mut m = oh[ci]
+        pilot mut cr = ow[ci]
+        if horiz {
+            m = ow[ci]
+            cr = oh[ci]
+        }
+        pilot mut cp = 0.0
+        if ca == CROSS_CENTER {
+            cp = (self_cross - cr) * 0.5
+        } else if ca == CROSS_END {
+            cp = self_cross - cr
+        } else if ca == CROSS_BASELINE {
+            pilot mut a = oh[ci]
+            if obl[ci] >= 0.0 { a = obl[ci] }
+            cp = max_above - a
+        }
+        if horiz {
+            place(ci, cursor, cp)
+            if obl[ci] >= 0.0 {
+                pilot cb = cp + obl[ci]
+                if base < 0.0 or cb < base {
+                    base = cb
+                    src = ci
+                }
+            }
+        } else {
+            place(ci, cp, cursor)
+            if base < 0.0 and obl[ci] >= 0.0 {
+                base = cursor + obl[ci]
+                src = ci
+            }
+        }
+        cursor = cursor + m + gap + between
+        c = ln_next[ci]
+    }
+    if ca == CROSS_BASELINE and n > 0 { base = max_above }
+    bl[i] = base
+    bl_src[i] = src
+    if horiz {
+        sz_w[i] = self_main
+        sz_h[i] = self_cross
+    } else {
+        sz_w[i] = self_cross
+        sz_h[i] = self_main
+    }
+}
+
+-- ------------------------------------------------------------ Stack (§5.3)
+
+task perform_stack(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    bl_src[i] = -1
+    pilot mut w = 0.0
+    pilot mut h = 0.0
+    pilot mut any = false
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        if ps_mask[ci] == 0 {
+            layout_child(ci, 0.0, mxw, 0.0, mxh, true)
+            if ow[ci] > w { w = ow[ci] }
+            if oh[ci] > h { h = oh[ci] }
+            any = true
+        }
+        c = ln_next[ci]
+    }
+    pilot mut sw = 0.0
+    pilot mut sh = 0.0
+    if any {
+        sw = clampn(w, mnw, mxw)
+        sh = clampn(h, mnh, mxh)
+    } else {
+        -- biggest; an unbounded axis falls back to the smallest
+        sw = mxw
+        sh = mxh
+        if sw == g_inf {
+            diag(DIAG_UNBOUNDED_STACK, i, AXIS_H)
+            sw = mnw
+        }
+        if sh == g_inf {
+            diag(DIAG_UNBOUNDED_STACK, i, AXIS_V)
+            sh = mnh
+        }
+    }
+    pilot mut fx = 0.0
+    pilot mut fy = 0.0
+    if al_set[i] != 0 {
+        fx = al_x[i] * 0.5 + 0.5
+        fy = al_y[i] * 0.5 + 0.5
+    }
+    pilot mut base = -1.0
+    c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        pilot m = ps_mask[ci]
+        if m == 0 {
+            pilot y = (sh - oh[ci]) * fy
+            place(ci, (sw - ow[ci]) * fx, y)
+            if base < 0.0 and obl[ci] >= 0.0 {
+                base = y + obl[ci]
+                bl_src[i] = ci
+            }
+        } else {
+            pilot hl = (m & POS_LEFT) != 0
+            pilot hr = (m & POS_RIGHT) != 0
+            pilot ht = (m & POS_TOP) != 0
+            pilot hb = (m & POS_BOTTOM) != 0
+            pilot mut wlo = 0.0
+            pilot mut whi = sw
+            if hl and hr {
+                wlo = maxn(0.0, sw - ps_l[ci] - ps_r[ci])
+                whi = wlo
+            } else if (m & POS_WIDTH) != 0 {
+                wlo = ps_w[ci]
+                whi = wlo
+            }
+            pilot mut hlo = 0.0
+            pilot mut hhi = sh
+            if ht and hb {
+                hlo = maxn(0.0, sh - ps_t[ci] - ps_b[ci])
+                hhi = hlo
+            } else if (m & POS_HEIGHT) != 0 {
+                hlo = ps_h[ci]
+                hhi = hlo
+            }
+            -- The stack needs the child's size only to anchor it right/bottom
+            -- or by alignment; a left+top anchored child is a relayout boundary.
+            layout_child(ci, wlo, whi, hlo, hhi, not (hl and ht))
+            pilot mut x = (sw - ow[ci]) * fx
+            if hl { x = ps_l[ci] } else if hr { x = sw - ps_r[ci] - ow[ci] }
+            pilot mut y = (sh - oh[ci]) * fy
+            if ht { y = ps_t[ci] } else if hb { y = sh - ps_b[ci] - oh[ci] }
+            place(ci, x, y)
+        }
+        c = ln_next[ci]
+    }
+    sz_w[i] = sw
+    sz_h[i] = sh
+    bl[i] = base
+}
+
+-- ------------------------------------------------------------ Wrap (§5.4)
+
+task perform_wrap(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    pilot horiz = fx_dir[i] == AXIS_H
+    pilot mut main_max = mxw
+    pilot mut main_min = mnw
+    pilot mut cross_max = mxh
+    pilot mut cross_min = mnh
+    if not horiz {
+        main_max = mxh
+        main_min = mnh
+        cross_max = mxw
+        cross_min = mnw
+    }
+    pilot spacing = fx_gap[i]
+    pilot run_spacing = wr_run_spacing[i]
+    -- Pass 1: lay out (loosened) and break into runs.
+    pilot mut runs = 0
+    pilot mut widest = 0.0
+    pilot mut total_cross = 0.0
+    pilot mut run_main = 0.0
+    pilot mut run_cross = 0.0
+    pilot mut run_n = 0
+    pilot mut run_first = -1
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        layout_child(ci, 0.0, mxw, 0.0, mxh, true)
+        pilot mut cm = oh[ci]
+        pilot mut cc = ow[ci]
+        if horiz {
+            cm = ow[ci]
+            cc = oh[ci]
+        }
+        if run_n > 0 and run_main + spacing + cm > main_max + LAYOUT_EPS {
+            wr_rm[run_first] = run_main
+            wr_rc[run_first] = run_cross
+            wr_rn[run_first] = run_n
+            if run_main > widest { widest = run_main }
+            if runs > 0 { total_cross = total_cross + run_spacing }
+            total_cross = total_cross + run_cross
+            runs += 1
+            run_main = 0.0
+            run_cross = 0.0
+            run_n = 0
+        }
+        if run_n == 0 {
+            run_first = ci
+            wr_start[ci] = 1
+            run_main = cm
+        } else {
+            wr_start[ci] = 0
+            run_main = run_main + spacing + cm
+        }
+        if cc > run_cross { run_cross = cc }
+        run_n += 1
+        c = ln_next[ci]
+    }
+    if run_n > 0 {
+        wr_rm[run_first] = run_main
+        wr_rc[run_first] = run_cross
+        wr_rn[run_first] = run_n
+        if run_main > widest { widest = run_main }
+        if runs > 0 { total_cross = total_cross + run_spacing }
+        total_cross = total_cross + run_cross
+        runs += 1
+    }
+    pilot self_main = clampn(widest, main_min, main_max)
+    pilot self_cross = clampn(total_cross, cross_min, cross_max)
+    -- Pass 2: align runs on the cross axis, children within each run.
+    distribute(wr_run_align[i], maxn(0.0, self_cross - total_cross), runs)
+    pilot run_between = g_between
+    pilot mut cross_cursor = g_lead
+    pilot mut first_run = true
+    pilot mut cur_rc = 0.0
+    pilot mut main_cursor = 0.0
+    pilot mut child_between = 0.0
+    pilot ca = fx_cross_align[i]
+    pilot align = fx_main_align[i]
+    c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        if wr_start[ci] == 1 {
+            if not first_run { cross_cursor = cross_cursor + cur_rc + run_spacing + run_between }
+            first_run = false
+            cur_rc = wr_rc[ci]
+            distribute(align, maxn(0.0, self_main - wr_rm[ci]), wr_rn[ci])
+            main_cursor = g_lead
+            child_between = g_between
+        }
+        pilot mut cm = oh[ci]
+        pilot mut cc = ow[ci]
+        if horiz {
+            cm = ow[ci]
+            cc = oh[ci]
+        }
+        pilot mut cp = 0.0
+        if ca == CROSS_CENTER { cp = (cur_rc - cc) * 0.5 } else if ca == CROSS_END { cp = cur_rc - cc }
+        if horiz {
+            place(ci, main_cursor, cross_cursor + cp)
+        } else {
+            place(ci, cross_cursor + cp, main_cursor)
+        }
+        main_cursor = main_cursor + cm + spacing + child_between
+        c = ln_next[ci]
+    }
+    if horiz {
+        sz_w[i] = self_main
+        sz_h[i] = self_cross
+    } else {
+        sz_w[i] = self_cross
+        sz_h[i] = self_main
+    }
+    bl[i] = -1.0
+    bl_src[i] = -1
+}
+
+-- ------------------------------------------------------------ TextLeaf (§5.5)
+
+task perform_text(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    -- Keyed on the exact width: two widths however close can sit on either
+    -- side of a line-break threshold.
+    if tx_c_rev[i] != tx_rev[i] or tx_c_maxw[i] != mxw {
+        text_measure_dispatch(tx_measurer[i], tx_text[i], tx_adv[i], tx_line_h[i], mxw, tx_max_lines[i])
+        tx_c_rev[i] = tx_rev[i]
+        tx_c_maxw[i] = mxw
+        tx_c_w[i] = measured_w()
+        tx_c_h[i] = measured_h()
+        tx_c_lines[i] = measured_lines()
+        tx_measure_count[i] = tx_measure_count[i] + 1
+    }
+    sz_w[i] = clampn(tx_c_w[i], mnw, mxw)
+    sz_h[i] = clampn(tx_c_h[i], mnh, mxh)
+    if tx_c_lines[i] > 0 { bl[i] = tx_ascent[i] } else { bl[i] = -1.0 }
+    bl_src[i] = -1
+}
+
+-- ------------------------------------------------------------ ScrollViewport (§5.6)
+
+-- Clamp the scroll offset to the content and place the content at -offset.
+task scroll_clamp_place(i: int) -> void {
+    pilot axis = sc_axis[i]
+    pilot mut x = 0.0
+    pilot mut y = 0.0
+    if axis != AXIS_V { x = clampn(sc_x[i], 0.0, maxn(0.0, sc_cw[i] - sz_w[i])) }
+    if axis != AXIS_H { y = clampn(sc_y[i], 0.0, maxn(0.0, sc_ch[i] - sz_h[i])) }
+    sc_x[i] = x
+    sc_y[i] = y
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        place(ci, 0.0 - x, 0.0 - y)
+        c = ln_next[ci]
+    }
+}
+
+task perform_scroll(i: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    pilot axis = sc_axis[i]
+    pilot wb = mxw < g_inf
+    pilot hb = mxh < g_inf
+    pilot fill = sc_fill[i] != 0
+    -- Content constraints: unbounded along each scroll axis, tight to the
+    -- viewport across it (loose when the viewport itself is unbounded there).
+    pilot mut wlo = 0.0
+    pilot mut whi = g_inf
+    pilot mut hlo = 0.0
+    pilot mut hhi = g_inf
+    if axis == AXIS_V {
+        if wb {
+            wlo = mxw
+            whi = mxw
+        }
+        if fill and hb { hlo = mxh }
+    } else if axis == AXIS_H {
+        if hb {
+            hlo = mxh
+            hhi = mxh
+        }
+        if fill and wb { wlo = mxw }
+    } else {
+        if fill and wb { wlo = mxw }
+        if fill and hb { hlo = mxh }
+    }
+    -- The viewport needs the content size only where it is itself unbounded.
+    pilot uses = not (wb and hb)
+    pilot mut cw = 0.0
+    pilot mut ch = 0.0
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        layout_child(ci, wlo, whi, hlo, hhi, uses)
+        if ow[ci] > cw { cw = ow[ci] }
+        if oh[ci] > ch { ch = oh[ci] }
+        c = ln_next[ci]
+    }
+    pilot mut vw = mxw
+    if not wb { vw = clampn(cw, mnw, mxw) }
+    pilot mut vh = mxh
+    if not hb { vh = clampn(ch, mnh, mxh) }
+    sz_w[i] = vw
+    sz_h[i] = vh
+    sc_cw[i] = cw
+    sc_ch[i] = ch
+    bl[i] = -1.0
+    bl_src[i] = -1
+    scroll_clamp_place(i)
+    g_sbp = wb and hb
+}
+
+-- Recompute the content size from the children (after one of them was
+-- relaid out on its own as a boundary) and re-clamp.
+task scroll_refresh(i: int) -> void {
+    pilot mut cw = 0.0
+    pilot mut ch = 0.0
+    pilot mut c = ln_first[i]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        if ow[ci] > cw { cw = ow[ci] }
+        if oh[ci] > ch { ch = oh[ci] }
+        c = ln_next[ci]
+    }
+    sc_cw[i] = cw
+    sc_ch[i] = ch
+    scroll_clamp_place(i)
+}
+
+-- Scrolling is a paint-only change: clamp, move the content, no relayout.
+task scroll_set_offset(t: LayoutTree, id: int, x: num, y: num) -> void {
+    if not slot_contains(t.slots, id) { give back }
+    pilot i = handle_index(id)
+    -- NaN would survive the clamp; infinity clamps to the end.
+    if x == x { sc_x[i] = x } else { sc_x[i] = 0.0 }
+    if y == y { sc_y[i] = y } else { sc_y[i] = 0.0 }
+    if (ln_flags[i] & FLAG_LAID_OUT) != 0 { scroll_clamp_place(i) }
+    ln_flags[i] = ln_flags[i] | FLAG_DIRTY_PAINT
+}
+
+-- ------------------------------------------------------------ drivers
+
+-- A root has no parent to place it: it sits at the origin with no margin,
+-- also when an earlier parent had put it somewhere else.
+task settle_root(i: int) -> void {
+    ow[i] = sz_w[i]
+    oh[i] = sz_h[i]
+    obl[i] = bl[i]
+    off_x[i] = 0.0
+    off_y[i] = 0.0
+}
+
+-- Lay out the tree under `root` with tight (w, h) (the window), then flush
+-- any other dirty boundaries. Clean subtrees with unchanged constraints are
+-- skipped in O(1), so calling this every frame is cheap.
+task layout_root(t: LayoutTree, root: int, w: num, h: num) -> void {
+    if not slot_contains(t.slots, root) { give back }
+    pilot i = handle_index(root)
+    layout_node(i, w, w, h, h, true)
+    settle_root(i)
+    flush_layout(t)
+}
+
+task layout_root_with(t: LayoutTree, root: int, mnw: num, mxw: num, mnh: num, mxh: num) -> void {
+    if not slot_contains(t.slots, root) { give back }
+    pilot i = handle_index(root)
+    layout_node(i, mnw, mxw, mnh, mxh, true)
+    settle_root(i)
+    flush_layout(t)
+}
+
+-- Pick container pi's baseline from its placed children, by the same rule as
+-- its perform_* task. Writes bl / bl_src; the other kinds have no baseline.
+task pick_baseline(pi: int) -> void {
+    pilot kind = ln_kind[pi]
+    if kind != KIND_BOX and kind != KIND_STACK and kind != KIND_FLEX { give back }
+    -- A Row takes its topmost baseline, everything else its first.
+    pilot topmost = kind == KIND_FLEX and fx_dir[pi] == AXIS_H
+    pilot mut base = -1.0
+    pilot mut src = -1
+    pilot mut c = ln_first[pi]
+    repeat while c != 0 {
+        pilot ci = c & IDX_MASK
+        pilot floating = kind == KIND_STACK and ps_mask[ci] != 0
+        if obl[ci] >= 0.0 and not floating {
+            pilot b = off_y[ci] - mar_t[ci] + obl[ci]
+            if base < 0.0 or (topmost and b < base) {
+                base = b
+                src = ci
+            }
+        }
+        c = ln_next[ci]
+    }
+    bl[pi] = base
+    bl_src[pi] = src
+}
+
+-- Boundary i was laid out on its own and its baseline moved. No ancestor
+-- moves or resizes for that, but the ones that forward a baseline cached the
+-- old one: refresh them upwards until one is unaffected. If a baseline-
+-- aligned Row had read such an ancestor (i was not its source, or the mark
+-- would have climbed), that Row is queued.
+task baseline_changed(i: int) -> void {
+    pilot mut cur = i
+    repeat while true {
+        pilot p = ln_parent[cur]
+        if p == 0 { give back }
+        pilot pi = p & IDX_MASK
+        pick_baseline(pi)
+        pilot mut next = -1.0
+        if bl[pi] >= 0.0 { next = bl[pi] + mar_t[pi] }
+        -- Compare with the value handed on last time, not with the previous
+        -- bl: moves too small to forward would otherwise never add up.
+        pilot moved = next - obl[pi]
+        if moved <= LAYOUT_EPS and moved >= 0.0 - LAYOUT_EPS { give back }
+        obl[pi] = next
+        if (ln_flags[pi] & FLAG_BASELINE_USED) != 0 {
+            mark_idx(pi)
+            give back
+        }
+        cur = pi
+    }
+}
+
+-- docs/04 §4.3: relayout dirty boundaries top-down (ascending depth), each
+-- with its cached constraints. Returns how many boundaries ran. A pass can
+-- queue a shallower boundary (baseline_changed), so go on until none is left.
+task flush_layout(t: LayoutTree) -> int {
+    pilot mut ran = 0
+    repeat while dirty_q.length() > 0 { ran += flush_pass(t) }
+    give back ran
+}
+
+task flush_pass(t: LayoutTree) -> int {
+    pilot n = dirty_q.length()
+    pilot mut q: List<int> = []
+    pilot mut d: List<int> = []
+    for each k in 0..n {
+        pilot h = dirty_q[k]
+        pilot mut depth = -1
+        if slot_contains(t.slots, h) { depth = ln_depth[h & IDX_MASK] }
+        -- insertion sort by depth (stable; the queue is short in practice)
+        q.push(h)
+        d.push(depth)
+        pilot mut j = q.length() - 1
+        repeat while j > 0 and d[j - 1] > d[j] {
+            pilot th = q[j]
+            q[j] = q[j - 1]
+            q[j - 1] = th
+            pilot td = d[j]
+            d[j] = d[j - 1]
+            d[j - 1] = td
+            j -= 1
+        }
+    }
+    pilot e: List<int> = []
+    dirty_q = e
+    pilot mut ran = 0
+    for each k in 0..n {
+        pilot h = q[k]
+        if d[k] >= 0 and slot_contains(t.slots, h) {
+            pilot i = h & IDX_MASK
+            pilot f = ln_flags[i]
+            if (f & FLAG_DIRTY_LAYOUT) != 0 and (f & FLAG_BOUNDARY) != 0 and (f & FLAG_LAID_OUT) != 0 {
+                pilot old_w = sz_w[i]
+                pilot old_h = sz_h[i]
+                layout_node(i, lc_min_w[i], lc_max_w[i], lc_min_h[i], lc_max_h[i], lc_uses[i] == 1)
+                -- layout_child clamps the margin box to what the parent
+                -- offered. That clamp only bites when the margins eat the
+                -- whole offer, which pins the inner size at 0: a size that
+                -- changed was not clamped, and one that did not keeps its box.
+                if sz_w[i] != old_w { ow[i] = sz_w[i] + mar_l[i] + mar_r[i] }
+                if sz_h[i] != old_h { oh[i] = sz_h[i] + mar_t[i] + mar_b[i] }
+                pilot old_obl = obl[i]
+                if bl[i] >= 0.0 { obl[i] = bl[i] + mar_t[i] } else { obl[i] = -1.0 }
+                if obl[i] != old_obl { baseline_changed(i) }
+                pilot p = ln_parent[i]
+                if p != 0 and ln_kind[p & IDX_MASK] == KIND_SCROLL { scroll_refresh(p & IDX_MASK) }
+                ran += 1
+            }
+        }
+    }
+    give back ran
+}

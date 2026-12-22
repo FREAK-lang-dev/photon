@@ -1,0 +1,163 @@
+-- photon_layout benchmark (Gate 1D): 5,000-node full layout and a
+-- single-boundary incremental relayout, timed with time::monotonic_ns().
+--
+-- Build optimized and run (from packages/photon_layout):
+--   freak build bench/layout_bench.fk --opt=3 -o /tmp/layout_bench && /tmp/layout_bench
+-- `freak test` also runs it (unoptimized) as a smoke check: it asserts only
+-- correctness, never timings.
+--
+-- Tree (5,003 nodes): root 800x600 -> vertical ScrollViewport -> Column
+-- gap 8 -> 100 cards. Card = Box 760x120 (fixed: a relayout boundary),
+-- padding 8, aligned top-left -> Column gap 4 -> 4 Rows (gap 4, centred)
+-- -> 5 TextLeafs + 5 boxes 12x12 + 1 Expanded box. 50 nodes per card.
+use std::test::{test_assert, test_assert_int}
+use self::tree::{LayoutTree, layout_tree_new, box_new, add_box, add_sized, add_text, row_new, column_new, scroll_new, append_child, box_set_size, node_set_padding_all, node_set_align, flex_set_gap, flex_set_cross_align, flex_child_set_grow, text_set, node_child_at, layout_live_count, layout_invalidate_all, layout_invalidate_subtree, reset_layout_counts, subtree_layout_count, node_layout_count, AXIS_V, CROSS_CENTER, FIT_TIGHT}
+use self::layout::{layout_root, flush_layout}
+
+fixed pilot CARDS: int = 100
+fixed pilot ROWS_PER_CARD: int = 4
+fixed pilot TEXTS_PER_ROW: int = 5
+fixed pilot FULL_RUNS: int = 50
+fixed pilot INCR_RUNS: int = 2000
+
+pilot mut samples: List<int> = []
+
+task build(t: LayoutTree) -> int {
+    pilot root = box_new(t)
+    pilot sc = scroll_new(t, AXIS_V)
+    append_child(t, root, sc)
+    pilot list = column_new(t)
+    append_child(t, sc, list)
+    flex_set_gap(t, list, 8.0)
+    for each c in 0..CARDS {
+        pilot card = add_box(t, list)
+        box_set_size(t, card, 760.0, 120.0)
+        node_set_padding_all(t, card, 8.0)
+        node_set_align(t, card, -1.0, -1.0)
+        pilot col = column_new(t)
+        append_child(t, card, col)
+        flex_set_gap(t, col, 4.0)
+        for each r in 0..ROWS_PER_CARD {
+            pilot row = row_new(t)
+            append_child(t, col, row)
+            flex_set_gap(t, row, 4.0)
+            flex_set_cross_align(t, row, CROSS_CENTER)
+            for each k in 0..TEXTS_PER_ROW {
+                add_text(t, row, "item " + (c * 100 + r * 10 + k).to_word())
+                add_sized(t, row, 12.0, 12.0)
+            }
+            pilot g = add_box(t, row)
+            flex_child_set_grow(t, g, 1.0, FIT_TIGHT)
+        }
+    }
+    give back root
+}
+
+-- microseconds with 3 decimals from nanoseconds
+task us_text(ns: int) -> word {
+    pilot us = ns / 1000
+    pilot frac = ns % 1000
+    pilot mut f = frac.to_word()
+    if frac < 100 { f = "0" + f }
+    if frac < 10 { f = "0" + f }
+    give back us.to_word() + "." + f
+}
+
+task sorted_samples() -> void {
+    pilot n = samples.length()
+    for each a in 1..n {
+        pilot mut j = a
+        repeat while j > 0 and samples[j - 1] > samples[j] {
+            pilot tmp = samples[j]
+            samples[j] = samples[j - 1]
+            samples[j - 1] = tmp
+            j -= 1
+        }
+    }
+}
+
+task clear_samples() -> void {
+    pilot e: List<int> = []
+    samples = e
+}
+
+task report(label: word) -> void {
+    sorted_samples()
+    pilot n = samples.length()
+    pilot mut total = 0
+    for each k in 0..n {
+        total += samples[k]
+    }
+    say "BENCH " + label + ": min " + us_text(samples[0]) + " us, median " + us_text(samples[n / 2]) + " us, mean " + us_text(total / n) + " us, max " + us_text(samples[n - 1]) + " us (" + n.to_word() + " runs)"
+}
+
+task main() {
+    pilot t = layout_tree_new()
+    pilot root = build(t)
+    pilot nodes = layout_live_count(t)
+    say "BENCH nodes: " + nodes.to_word()
+    test_assert_int("5,003 nodes", 5003, nodes)
+
+    -- Cold: first layout ever (measures 2,000 text leaves).
+    pilot t0 = time::monotonic_ns()
+    layout_root(t, root, 800.0, 600.0)
+    pilot t1 = time::monotonic_ns()
+    say "BENCH cold full layout (incl. text measuring): " + us_text(t1 - t0) + " us"
+    test_assert_int("every node laid out once", nodes, subtree_layout_count(t, root))
+
+    -- Warm full layout: every node dirty (layout_invalidate_all, timed
+    -- apart), measure caches valid.
+    clear_samples()
+    pilot mut inval_total = 0
+    for each k in 0..FULL_RUNS {
+        pilot a = time::monotonic_ns()
+        layout_invalidate_all(t)
+        pilot b = time::monotonic_ns()
+        layout_root(t, root, 800.0, 600.0)
+        pilot c = time::monotonic_ns()
+        inval_total += b - a
+        samples.push(c - b)
+    }
+    report("full layout, 5003 nodes")
+    say "BENCH invalidate_all (not included above): mean " + us_text(inval_total / FULL_RUNS) + " us"
+
+    -- Incremental: edit one text deep in card 50, flush. One boundary (the
+    -- card) relays out: card, column, the row, and the edited text (the
+    -- other leaves are cache hits).
+    pilot sc = node_child_at(t, root, 0)
+    pilot list = node_child_at(t, sc, 0)
+    pilot card = node_child_at(t, list, 50)
+    pilot ccol = node_child_at(t, card, 0)
+    pilot row = node_child_at(t, ccol, 2)
+    pilot leaf = node_child_at(t, row, 4)
+    reset_layout_counts(t)
+    text_set(t, leaf, "edited")
+    test_assert_int("one boundary", 1, flush_layout(t))
+    test_assert_int("root untouched", 0, node_layout_count(t, root))
+    test_assert_int("only the card subtree ran", subtree_layout_count(t, root), subtree_layout_count(t, card))
+    say "BENCH incremental relayout touched " + subtree_layout_count(t, root).to_word() + " nodes"
+    clear_samples()
+    for each k in 0..INCR_RUNS {
+        pilot a = time::monotonic_ns()
+        if k % 2 == 0 { text_set(t, leaf, "item x") } else { text_set(t, leaf, "item yy") }
+        flush_layout(t)
+        pilot b = time::monotonic_ns()
+        samples.push(b - a)
+    }
+    report("incremental single-boundary relayout (text_set + flush)")
+
+    -- Worst case for one boundary: every node of the 50-node card dirty.
+    reset_layout_counts(t)
+    layout_invalidate_subtree(t, card)
+    test_assert_int("one boundary (whole card)", 1, flush_layout(t))
+    test_assert_int("all 50 card nodes ran", 50, subtree_layout_count(t, root))
+    clear_samples()
+    for each k in 0..INCR_RUNS {
+        pilot a = time::monotonic_ns()
+        layout_invalidate_subtree(t, card)
+        flush_layout(t)
+        pilot b = time::monotonic_ns()
+        samples.push(b - a)
+    }
+    report("incremental single-boundary relayout, whole 50-node card dirty")
+}
